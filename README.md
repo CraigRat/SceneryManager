@@ -27,12 +27,17 @@ Python/Tkinter desktop tool (and CLI checker) to inspect, validate, back up, reo
 
 ### Launch the GUI
 ```bash
+./launch_ui.sh
+```
+
+Or run directly with Python:
+```bash
 python3 main.py
 ```
 
 Or specify a different file path:
 ```bash
-python3 main.py "/path/to/Custom Scenery/scenery_packs.ini"
+./launch_ui.sh "/path/to/Custom Scenery/scenery_packs.ini"
 ```
 
 ### CLI Check Only
@@ -45,6 +50,22 @@ python3 main.py --check
 python3 main.py --backup --check
 ```
 
+### List or Tidy Backed-Up `.ini` Revisions (CLI)
+```bash
+# List all dated backups newest-first with revision numbers
+python3 main.py --tidy-backups
+
+# Preview keeping only the 5 newest backups (no files deleted)
+python3 main.py --keep-revs 5 --dry-run
+
+# Keep the 5 newest backups and delete older ones
+python3 main.py --keep-revs 5
+
+# Delete specific revisions by revision number (1 = newest) or filename
+python3 main.py --delete-rev 3,4
+python3 main.py --delete-rev scenery_packs_bak20261226.ini
+```
+
 ### CLI Exit Codes
 - `0` — Success / validation completed with no errors
 - `1` — Validation completed with one or more `ERROR`-level issues
@@ -53,6 +74,8 @@ python3 main.py --backup --check
 ## Backups & Safe Saving
 
 Backups are saved next to `scenery_packs.ini` using the format `scenery_packs_bakYYYYMMDD.ini`. If a backup already exists for today, a timestamp (`_HHMMSS`, plus a numeric suffix on same-second collisions) is appended so previous backups are never overwritten. Saving from the GUI always creates a backup automatically and writes atomically via a temporary file while preserving line endings and file permissions.
+
+Use **Tidy Backups...** in the GUI (or `--tidy-backups` / `--keep-revs` / `--delete-rev` on the CLI) to inspect existing dated backup revisions, mark individual revisions to keep or delete, or quickly keep only the latest `N` revisions. Only verified dated backup files for the active `.ini` are ever deleted—the live `scenery_packs.ini` and unrelated files are always protected.
 
 ## Keyboard Shortcuts
 

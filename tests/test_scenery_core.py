@@ -23,7 +23,10 @@ from scenery_core import (
     backup_scenery_file,
     check_scenery_file,
     classify_by_name,
+    delete_backup_files,
+    list_backup_files,
     load_scenery_file,
+    plan_backup_retention,
     save_scenery_file,
     sort_entries,
 )
@@ -430,3 +433,135 @@ def test_directory_and_oversized_file_errors_and_cli_exit_codes(
     assert okExitCode == 0
     assert "Backup created:" in stdoutText
     assert "All checks passed" in stdoutText
+
+
+# ---------------------------------------------------------------------------
+# Backup revision discovery, retention, safe deletion, and CLI tidy tests
+# ---------------------------------------------------------------------------
+
+
+def test_list_backups_sorts_newest_first_and_ignores_unrelated_or_invalid_files(
+    tmp_path: Path,
+) -> None:
+    """Verify backup listing orders newest-first and ignores active INI, invalid dates, symlinks, and dirs."""
+    customSceneryDir = tmp_path / "Custom Scenery"
+    customSceneryDir.mkdir()
+    iniPath = _write_ini(customSceneryDir, ["SCENERY_PACK *GLOBAL_AIRPORTS*"])
+
+    # Create valid backups across days and within the same second.
+    dayOneFirst = backup_scenery_file(iniPath, now=datetime(2026, 12, 25, 9, 0, 0))
+    dayTwoFirst = backup_scenery_file(iniPath, now=datetime(2026, 12, 26, 10, 0, 0))
+    dayTwoSecond = backup_scenery_file(iniPath, now=datetime(2026, 12, 26, 18, 45, 10))
+    dayTwoCollision = backup_scenery_file(iniPath, now=datetime(2026, 12, 26, 18, 45, 10))
+
+    # Create decoy files that must NEVER be returned as valid backups.
+    (customSceneryDir / "other_bak20261227.ini").write_text("unrelated", encoding="utf-8")
+    (customSceneryDir / "scenery_packs_bak20269999.ini").write_text("bad date", encoding="utf-8")
+    (customSceneryDir / "scenery_packs_bak20261227.ini").mkdir()  # directory decoy
+    os.symlink(dayOneFirst, customSceneryDir / "scenery_packs_bak20261228.ini")  # symlink decoy
+
+    revisions = list_backup_files(iniPath)
+    assert [revision.path for revision in revisions] == [
+        dayTwoCollision,
+        dayTwoSecond,
+        dayTwoFirst,
+        dayOneFirst,
+    ]
+
+
+def test_plan_backup_retention_and_safe_deletion(tmp_path: Path) -> None:
+    """Verify retention planning and that delete_backup_files refuses non-backup targets."""
+    customSceneryDir = tmp_path / "Custom Scenery"
+    customSceneryDir.mkdir()
+    iniPath = _write_ini(customSceneryDir, ["SCENERY_PACK *GLOBAL_AIRPORTS*"])
+    unrelatedFile = customSceneryDir / "notes.ini"
+    unrelatedFile.write_text("keep me", encoding="utf-8")
+    outsideFile = tmp_path / "scenery_packs_bak20261225.ini"
+    outsideFile.write_text("outside", encoding="utf-8")
+
+    backupOne = backup_scenery_file(iniPath, now=datetime(2026, 12, 24, 10, 0, 0))
+    backupTwo = backup_scenery_file(iniPath, now=datetime(2026, 12, 25, 10, 0, 0))
+    backupThree = backup_scenery_file(iniPath, now=datetime(2026, 12, 26, 10, 0, 0))
+
+    revisions = list_backup_files(iniPath)
+    assert len(revisions) == 3
+
+    revisionsToKeep, revisionsToDelete = plan_backup_retention(revisions, keepLatest=2)
+    assert [revision.path for revision in revisionsToKeep] == [backupThree, backupTwo]
+    assert [revision.path for revision in revisionsToDelete] == [backupOne]
+
+    keepNone, deleteAll = plan_backup_retention(revisions, keepLatest=0)
+    assert keepNone == []
+    assert len(deleteAll) == 3
+
+    with pytest.raises(ValueError):
+        plan_backup_retention(revisions, keepLatest=-1)
+
+    # Attempt to delete one valid backup plus unsafe targets (active INI, unrelated file, outside file).
+    tidyResult = delete_backup_files(iniPath, [backupOne, iniPath, unrelatedFile, outsideFile])
+    assert tidyResult.deletedPaths == [backupOne]
+    assert tidyResult.bytesFreed > 0
+    assert not backupOne.exists()
+    assert set(tidyResult.keptPaths) == {backupTwo, backupThree}
+    assert len(tidyResult.failedDeletions) == 3
+    assert iniPath.exists()
+    assert unrelatedFile.exists()
+    assert outsideFile.exists()
+
+
+def test_cli_tidy_backups_list_keep_revs_delete_rev_and_dry_run(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Verify CLI --tidy-backups, --keep-revs, --delete-rev, --dry-run, and argument validation."""
+    customSceneryDir = tmp_path / "Custom Scenery"
+    customSceneryDir.mkdir()
+    iniPath = _write_ini(customSceneryDir, ["SCENERY_PACK *GLOBAL_AIRPORTS*"])
+
+    revOldest = backup_scenery_file(iniPath, now=datetime(2026, 12, 23, 10, 0, 0))
+    revThird = backup_scenery_file(iniPath, now=datetime(2026, 12, 24, 10, 0, 0))
+    revSecond = backup_scenery_file(iniPath, now=datetime(2026, 12, 25, 10, 0, 0))
+    revNewest = backup_scenery_file(iniPath, now=datetime(2026, 12, 26, 10, 0, 0))
+
+    # 1. Listing mode prints all 4 revisions without modifying disk.
+    listCode = cliMain.main(["--tidy-backups", str(iniPath)])
+    assert listCode == 0
+    listOut = capsys.readouterr().out
+    assert "Found 4 revision(s)" in listOut
+    assert revNewest.name in listOut
+
+    # 2. Dry-run with --keep-revs 2 previews deletions without deleting files.
+    dryCode = cliMain.main(["--keep-revs", "2", "--dry-run", str(iniPath)])
+    assert dryCode == 0
+    dryOut = capsys.readouterr().out
+    assert "[DRY RUN]" in dryOut
+    assert revOldest.exists() and revThird.exists()
+
+    # 3. Selective deletion by revision number (#2) and filename (revOldest).
+    selectiveCode = cliMain.main(
+        ["--delete-rev", f"2,{revOldest.name}", str(iniPath)]
+    )
+    assert selectiveCode == 0
+    capsys.readouterr()
+    assert not revSecond.exists()
+    assert not revOldest.exists()
+    assert revNewest.exists() and revThird.exists()
+
+    # 4. Retain only the single newest revision.
+    keepOneCode = cliMain.main(["--keep-revs", "1", str(iniPath)])
+    assert keepOneCode == 0
+    capsys.readouterr()
+    assert revNewest.exists()
+    assert not revThird.exists()
+
+    # 5. Reject conflicting or invalid CLI options cleanly with exit code 2.
+    conflictCode = cliMain.main(["--keep-revs", "1", "--delete-rev", "1", str(iniPath)])
+    assert conflictCode == 2
+    assert "not both" in capsys.readouterr().err.lower()
+
+    outOfRangeCode = cliMain.main(["--delete-rev", "99", str(iniPath)])
+    assert outOfRangeCode == 2
+    assert "out of range" in capsys.readouterr().err.lower()
+
+    negativeCode = cliMain.main(["--keep-revs", "-2", str(iniPath)])
+    assert negativeCode == 2
+    assert ">= 0" in capsys.readouterr().err

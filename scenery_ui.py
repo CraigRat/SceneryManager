@@ -6,9 +6,12 @@ import copy
 import tkinter as tk
 from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
+from typing import Callable
 
 from scenery_core import (
     DEFAULT_INI_PATH,
+    BackupRevision,
+    BackupTidyResult,
     Category,
     CheckReport,
     DiskStatus,
@@ -19,7 +22,11 @@ from scenery_core import (
     backup_scenery_file,
     check_scenery_file,
     classify_by_name,
+    delete_backup_files,
+    format_size_human,
+    list_backup_files,
     load_scenery_file,
+    plan_backup_retention,
     save_scenery_file,
     sort_entries,
 )
@@ -39,10 +46,18 @@ SEVERITY_FILTER_OPTIONS = ("All", "Error", "Warning", "Info")
 # Maximum number of in-memory undo snapshots retained during an editing session.
 MAX_UNDO_HISTORY = 50
 
+# Default number of newest backup revisions prefilled in the Tidy Backups dialog.
+DEFAULT_KEEP_LATEST_BACKUPS = 5
+
 # Initial window geometry and minimum usable dimensions (pixels).
 DEFAULT_WINDOW_GEOMETRY = "1180x760"
 MIN_WINDOW_WIDTH = 920
 MIN_WINDOW_HEIGHT = 560
+
+# Tidy Backups dialog geometry and minimum dimensions (pixels).
+TIDY_DIALOG_GEOMETRY = "840x480"
+TIDY_DIALOG_MIN_WIDTH = 700
+TIDY_DIALOG_MIN_HEIGHT = 380
 
 # Base window title (prefixed with '*' when unsaved changes exist).
 APP_TITLE = "X-Plane 12 Scenery Manager"
@@ -274,6 +289,45 @@ class SceneryManagerApp:
             bordercolor=[("selected", palette["accent"])],
         )
 
+        # Destructive confirmation button (used in Tidy Backups dialog).
+        ttkStyle.configure(
+            "Danger.TButton",
+            font=("TkDefaultFont", 9, "bold"),
+            background=palette["errorBg"],
+            foreground=palette["errorForeground"],
+            bordercolor=palette["errorForeground"],
+            padding=(10, 4),
+        )
+        ttkStyle.map(
+            "Danger.TButton",
+            background=[
+                ("disabled", palette["windowBg"]),
+                ("pressed", "#5c242b"),
+                ("active", "#4f252a"),
+            ],
+            foreground=[("disabled", palette["disabledForeground"])],
+            bordercolor=[("disabled", palette["border"]), ("active", palette["errorForeground"])],
+        )
+
+        # Numeric spinbox (used for 'Keep latest N' backup count).
+        ttkStyle.configure(
+            "TSpinbox",
+            fieldbackground=palette["viewBg"],
+            background=palette["surfaceBg"],
+            foreground=palette["foreground"],
+            arrowcolor=palette["foreground"],
+            insertcolor=palette["foreground"],
+            bordercolor=palette["border"],
+            lightcolor=palette["surfaceBg"],
+            darkcolor=palette["windowBg"],
+            padding=3,
+        )
+        ttkStyle.map(
+            "TSpinbox",
+            bordercolor=[("focus", palette["accent"]), ("active", palette["accent"])],
+            arrowcolor=[("active", palette["accent"])],
+        )
+
         # Scrollbars.
         ttkStyle.configure(
             "TScrollbar",
@@ -335,6 +389,9 @@ class SceneryManagerApp:
         ttk.Button(fileBar, text="Browse...", command=self._browse_file).pack(side=tk.LEFT, padx=2)
         ttk.Button(fileBar, text="Reload", command=self._reload).pack(side=tk.LEFT, padx=2)
         ttk.Button(fileBar, text="Backup Now", command=self._backup_now).pack(side=tk.LEFT, padx=2)
+        ttk.Button(
+            fileBar, text="Tidy Backups...", command=self._open_tidy_backups_dialog
+        ).pack(side=tk.LEFT, padx=2)
         self.saveButton = ttk.Button(
             fileBar, text="Save", style="Save.TButton", command=self._save
         )
@@ -683,6 +740,41 @@ class SceneryManagerApp:
             return
         messagebox.showinfo("Backup Created", f"Backup saved to:\n{backupPath}")
         self._update_status(f"Backed up to {backupPath.name}")
+
+    def _open_tidy_backups_dialog(self) -> None:
+        """Open the modal Tidy Backups dialog for the current scenery_packs.ini path."""
+        targetPath = (
+            self.sceneryFile.path
+            if self.sceneryFile
+            else Path(self.iniPathVar.get().strip() or str(DEFAULT_INI_PATH))
+        )
+        if targetPath.is_dir():
+            messagebox.showwarning(
+                "Invalid Path",
+                f"Select a scenery_packs.ini file rather than a directory:\n{targetPath}",
+            )
+            return
+        if not targetPath.parent.is_dir():
+            messagebox.showwarning(
+                "Directory Not Found",
+                f"Could not find directory:\n{targetPath.parent}",
+            )
+            return
+
+        TidyBackupsDialog(
+            parentWindow=self.root,
+            iniPath=targetPath,
+            onTidiedCallback=self._on_backups_tidied,
+        )
+
+    def _on_backups_tidied(self, tidyResult: BackupTidyResult) -> None:
+        """Update the main status bar after backup revisions are deleted from TidyBackupsDialog."""
+        if tidyResult.deletedPaths:
+            freedText = format_size_human(tidyResult.bytesFreed)
+            self._update_status(
+                f"Deleted {len(tidyResult.deletedPaths)} backup(s) ({freedText} freed); "
+                f"{len(tidyResult.keptPaths)} kept"
+            )
 
     def _save(self) -> None:
         """Atomically save the current scenery_packs.ini with an automatic dated backup.
@@ -1135,6 +1227,345 @@ class SceneryManagerApp:
             f"{prefixMessage}  —  {summaryText}" if prefixMessage else summaryText
         )
         self.root.title(f"*{APP_TITLE}" if self.hasUnsavedChanges else APP_TITLE)
+
+
+class TidyBackupsDialog(tk.Toplevel):
+    """Modal dialog for inspecting backed-up .ini revisions and choosing which to keep or delete."""
+
+    def __init__(
+        self,
+        parentWindow: tk.Tk,
+        iniPath: Path,
+        onTidiedCallback: Callable[[BackupTidyResult], None] | None = None,
+    ) -> None:
+        """Initialize the Tidy Backups dialog and load all dated backup revisions for iniPath.
+
+        Parameters:
+            parentWindow: Parent Tk root window.
+            iniPath: Active scenery_packs.ini path whose sibling backups will be managed.
+            onTidiedCallback: Optional callback invoked with BackupTidyResult after deletion.
+        """
+        super().__init__(parentWindow)
+        self.iniPath = iniPath
+        self.onTidiedCallback = onTidiedCallback
+
+        # Current backup revisions (newest-first) and per-path delete mark set.
+        self.backupRevisions: list[BackupRevision] = []
+        self.markedForDelete: set[Path] = set()
+        self._treeItemToPath: dict[str, Path] = {}
+
+        # Reactive Tk variables for the Keep-Latest spinbox and footer summary.
+        self.keepLatestVar = tk.StringVar(value=str(DEFAULT_KEEP_LATEST_BACKUPS))
+        self.summaryTextVar = tk.StringVar(value="")
+
+        self.title(f"Tidy Backups — {iniPath.name}")
+        self.geometry(TIDY_DIALOG_GEOMETRY)
+        self.minsize(TIDY_DIALOG_MIN_WIDTH, TIDY_DIALOG_MIN_HEIGHT)
+        self.configure(bg=THEME_PALETTE["windowBg"])
+        self.transient(parentWindow)
+        self.grab_set()
+
+        self._build_dialog_layout()
+        self._bind_dialog_shortcuts()
+        self._reload_backups()
+
+    def _build_dialog_layout(self) -> None:
+        """Build the quick-selection toolbar, revisions Treeview, and confirmation footer."""
+        # Top instruction header.
+        headerFrame = ttk.Frame(self, padding=(10, 8, 10, 4))
+        headerFrame.pack(fill=tk.X)
+        ttk.Label(
+            headerFrame,
+            text=(
+                f"Dated backups for {self.iniPath.name} (newest first). "
+                "Double-click or press Space to toggle Keep / DELETE:"
+            ),
+        ).pack(side=tk.LEFT)
+
+        # Quick selection toolbar: Keep Latest N, Keep/Delete Selected, Keep All, Mark All Delete.
+        controlBar = ttk.Frame(self, padding=(10, 4, 10, 6))
+        controlBar.pack(fill=tk.X)
+
+        ttk.Label(controlBar, text="Keep latest:").pack(side=tk.LEFT, padx=(0, 4))
+        keepLatestSpinbox = ttk.Spinbox(
+            controlBar,
+            from_=0,
+            to=999,
+            width=5,
+            textvariable=self.keepLatestVar,
+        )
+        keepLatestSpinbox.pack(side=tk.LEFT, padx=(0, 4))
+        ttk.Button(
+            controlBar,
+            text="Apply Keep Latest",
+            command=self._apply_keep_latest,
+        ).pack(side=tk.LEFT, padx=(0, 6))
+
+        ttk.Separator(controlBar, orient=tk.VERTICAL).pack(side=tk.LEFT, fill=tk.Y, padx=6)
+
+        ttk.Button(
+            controlBar,
+            text="Keep Selected",
+            command=lambda: self._mark_selected(shouldDelete=False),
+        ).pack(side=tk.LEFT, padx=2)
+        ttk.Button(
+            controlBar,
+            text="Delete Selected",
+            command=lambda: self._mark_selected(shouldDelete=True),
+        ).pack(side=tk.LEFT, padx=2)
+
+        ttk.Separator(controlBar, orient=tk.VERTICAL).pack(side=tk.LEFT, fill=tk.Y, padx=6)
+
+        ttk.Button(
+            controlBar,
+            text="Keep All",
+            command=lambda: self._mark_all(shouldDelete=False),
+        ).pack(side=tk.LEFT, padx=2)
+        ttk.Button(
+            controlBar,
+            text="Mark All Delete",
+            command=lambda: self._mark_all(shouldDelete=True),
+        ).pack(side=tk.LEFT, padx=2)
+
+        # Backup revisions table.
+        tableFrame = ttk.Frame(self, padding=(10, 0, 10, 6))
+        tableFrame.pack(fill=tk.BOTH, expand=True)
+
+        backupColumns = ("rev", "action", "fileName", "timestamp", "size")
+        self.backupsTree = ttk.Treeview(
+            tableFrame, columns=backupColumns, show="headings", selectmode="extended"
+        )
+        self.backupsTree.heading("rev", text="Rev #", anchor=tk.E)
+        self.backupsTree.heading("action", text="Action", anchor=tk.CENTER)
+        self.backupsTree.heading("fileName", text="Backup File", anchor=tk.W)
+        self.backupsTree.heading("timestamp", text="Backup Date / Time", anchor=tk.W)
+        self.backupsTree.heading("size", text="Size", anchor=tk.E)
+
+        self.backupsTree.column("rev", width=56, minwidth=48, stretch=False, anchor=tk.E)
+        self.backupsTree.column("action", width=86, minwidth=72, stretch=False, anchor=tk.CENTER)
+        self.backupsTree.column("fileName", width=330, minwidth=200, stretch=True, anchor=tk.W)
+        self.backupsTree.column("timestamp", width=190, minwidth=140, stretch=False, anchor=tk.W)
+        self.backupsTree.column("size", width=86, minwidth=68, stretch=False, anchor=tk.E)
+
+        self.backupsTree.tag_configure(
+            "keep",
+            foreground=THEME_PALETTE["foreground"],
+            background=THEME_PALETTE["viewBg"],
+        )
+        self.backupsTree.tag_configure(
+            "delete",
+            foreground=THEME_PALETTE["errorForeground"],
+            background=THEME_PALETTE["errorBg"],
+        )
+
+        backupsYScrollbar = ttk.Scrollbar(
+            tableFrame, orient=tk.VERTICAL, command=self.backupsTree.yview
+        )
+        self.backupsTree.configure(yscrollcommand=backupsYScrollbar.set)
+        self.backupsTree.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+        backupsYScrollbar.pack(side=tk.RIGHT, fill=tk.Y)
+
+        self.backupsTree.bind("<Double-1>", self._on_double_click)
+
+        # Bottom summary and action buttons.
+        footerBar = ttk.Frame(self, padding=(10, 4, 10, 10))
+        footerBar.pack(fill=tk.X)
+
+        ttk.Label(footerBar, textvariable=self.summaryTextVar).pack(side=tk.LEFT)
+
+        ttk.Button(footerBar, text="Close", command=self.destroy).pack(side=tk.RIGHT, padx=(4, 0))
+        self.deleteMarkedButton = ttk.Button(
+            footerBar,
+            text="Delete Marked...",
+            style="Danger.TButton",
+            command=self._confirm_and_delete,
+            state=tk.DISABLED,
+        )
+        self.deleteMarkedButton.pack(side=tk.RIGHT, padx=4)
+        ttk.Button(footerBar, text="Refresh", command=self._reload_backups).pack(
+            side=tk.RIGHT, padx=4
+        )
+
+    def _bind_dialog_shortcuts(self) -> None:
+        """Register Space (toggle Keep/DELETE) and Escape (close dialog) shortcuts."""
+        self.backupsTree.bind("<space>", lambda _event: self._toggle_selected())
+        self.bind("<Escape>", lambda _event: self.destroy())
+
+    def _reload_backups(self) -> None:
+        """Scan disk for backup revisions and preserve delete marks for still-existing files."""
+        self.backupRevisions = list_backup_files(self.iniPath)
+        existingPaths = {revision.path for revision in self.backupRevisions}
+        self.markedForDelete.intersection_update(existingPaths)
+        self._refresh_table()
+
+    def _refresh_table(self, reselectPaths: set[Path] | None = None) -> None:
+        """Repopulate the backup revisions table, summary counts, and Delete button state."""
+        self.backupsTree.delete(*self.backupsTree.get_children())
+        self._treeItemToPath.clear()
+
+        for revNumber, revision in enumerate(self.backupRevisions, start=1):
+            isMarkedDelete = revision.path in self.markedForDelete
+            actionLabel = "DELETE" if isMarkedDelete else "Keep"
+            rowTag = "delete" if isMarkedDelete else "keep"
+            itemId = self.backupsTree.insert(
+                "",
+                tk.END,
+                values=(
+                    revNumber,
+                    actionLabel,
+                    revision.fileName,
+                    revision.displayTimestamp,
+                    format_size_human(revision.sizeBytes),
+                ),
+                tags=(rowTag,),
+            )
+            self._treeItemToPath[itemId] = revision.path
+
+        if reselectPaths:
+            matchingItems = [
+                itemId
+                for itemId, backupPath in self._treeItemToPath.items()
+                if backupPath in reselectPaths
+            ]
+            if matchingItems:
+                self.backupsTree.selection_set(matchingItems)
+                self.backupsTree.see(matchingItems[0])
+
+        totalCount = len(self.backupRevisions)
+        deleteRevisions = [
+            revision for revision in self.backupRevisions if revision.path in self.markedForDelete
+        ]
+        deleteCount = len(deleteRevisions)
+        keepCount = totalCount - deleteCount
+        freedBytes = sum(revision.sizeBytes for revision in deleteRevisions)
+
+        if totalCount == 0:
+            self.summaryTextVar.set("No dated backup files found.")
+        else:
+            self.summaryTextVar.set(
+                f"{totalCount} backup(s) total  |  Keep: {keepCount}  |  "
+                f"Delete: {deleteCount} ({format_size_human(freedBytes)} to free)"
+            )
+
+        self.deleteMarkedButton.configure(state=tk.NORMAL if deleteCount > 0 else tk.DISABLED)
+
+    def _selected_backup_paths(self) -> set[Path]:
+        """Return the set of backup Paths currently highlighted in the Treeview."""
+        return {
+            self._treeItemToPath[itemId]
+            for itemId in self.backupsTree.selection()
+            if itemId in self._treeItemToPath
+        }
+
+    def _on_double_click(self, event: tk.Event) -> None:
+        """Toggle Keep/DELETE when double-clicking a cell in the backups table."""
+        if self.backupsTree.identify_region(event.x, event.y) != "cell":
+            return
+        self._toggle_selected()
+
+    def _toggle_selected(self) -> None:
+        """Toggle the Keep/DELETE mark on all currently selected backup revisions."""
+        selectedPaths = self._selected_backup_paths()
+        if not selectedPaths:
+            return
+        for backupPath in selectedPaths:
+            if backupPath in self.markedForDelete:
+                self.markedForDelete.remove(backupPath)
+            else:
+                self.markedForDelete.add(backupPath)
+        self._refresh_table(reselectPaths=selectedPaths)
+
+    def _mark_selected(self, shouldDelete: bool) -> None:
+        """Explicitly mark selected revisions as DELETE (True) or Keep (False)."""
+        selectedPaths = self._selected_backup_paths()
+        if not selectedPaths:
+            return
+        if shouldDelete:
+            self.markedForDelete.update(selectedPaths)
+        else:
+            self.markedForDelete.difference_update(selectedPaths)
+        self._refresh_table(reselectPaths=selectedPaths)
+
+    def _mark_all(self, shouldDelete: bool) -> None:
+        """Mark every backup revision as DELETE (True) or Keep (False)."""
+        if shouldDelete:
+            self.markedForDelete = {revision.path for revision in self.backupRevisions}
+        else:
+            self.markedForDelete.clear()
+        self._refresh_table()
+
+    def _apply_keep_latest(self) -> None:
+        """Apply the 'Keep latest N' rule from the spinbox, marking older revisions for deletion."""
+        rawCountText = self.keepLatestVar.get().strip()
+        try:
+            keepCount = int(rawCountText)
+            if keepCount < 0:
+                raise ValueError("negative count")
+        except ValueError:
+            messagebox.showwarning(
+                "Invalid Number",
+                "Enter a whole number 0 or greater for 'Keep latest'.",
+                parent=self,
+            )
+            return
+
+        _revisionsToKeep, revisionsToDelete = plan_backup_retention(
+            self.backupRevisions, keepLatest=keepCount
+        )
+        self.markedForDelete = {revision.path for revision in revisionsToDelete}
+        self._refresh_table()
+
+    def _confirm_and_delete(self) -> None:
+        """Prompt for confirmation and delete all backup revisions currently marked DELETE."""
+        revisionsToDelete = [
+            revision for revision in self.backupRevisions if revision.path in self.markedForDelete
+        ]
+        if not revisionsToDelete:
+            return
+
+        keepCount = len(self.backupRevisions) - len(revisionsToDelete)
+        totalBytes = sum(revision.sizeBytes for revision in revisionsToDelete)
+        extraCaution = (
+            "\n\nWarning: This will delete ALL dated backups for this file."
+            if keepCount == 0
+            else ""
+        )
+        confirmed = messagebox.askyesno(
+            "Confirm Backup Deletion",
+            f"Permanently delete {len(revisionsToDelete)} backup revision(s) "
+            f"({format_size_human(totalBytes)}) and keep {keepCount} revision(s)?{extraCaution}",
+            parent=self,
+        )
+        if not confirmed:
+            return
+
+        tidyResult = delete_backup_files(
+            self.iniPath, [revision.path for revision in revisionsToDelete]
+        )
+        self._reload_backups()
+
+        if self.onTidiedCallback:
+            self.onTidiedCallback(tidyResult)
+
+        if tidyResult.failedDeletions:
+            failureLines = "\n".join(
+                f"• {failedPath.name}: {reason}"
+                for failedPath, reason in tidyResult.failedDeletions
+            )
+            messagebox.showwarning(
+                "Some Backups Could Not Be Deleted",
+                f"Deleted {len(tidyResult.deletedPaths)} backup(s), "
+                f"but {len(tidyResult.failedDeletions)} failed:\n\n{failureLines}",
+                parent=self,
+            )
+        else:
+            messagebox.showinfo(
+                "Backups Tidied",
+                f"Deleted {len(tidyResult.deletedPaths)} backup revision(s) "
+                f"({format_size_human(tidyResult.bytesFreed)} freed).\n"
+                f"{len(tidyResult.keptPaths)} revision(s) kept.",
+                parent=self,
+            )
 
 
 def run_gui(iniPath: Path | None = None) -> None:

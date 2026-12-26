@@ -296,6 +296,39 @@ class CheckReport:
         return sum(1 for issue in self.issues if issue.severity == Severity.INFO)
 
 
+@dataclass
+class BackupRevision:
+    """Metadata for a single dated backup revision of scenery_packs.ini."""
+
+    path: Path  # Full path to the backup file on disk
+    fileName: str  # Basename of the backup file
+    backupDate: datetime  # Timestamp parsed from the backup filename
+    hasTimeComponent: bool  # True when filename includes _HHMMSS
+    collisionCounter: int  # Numeric collision suffix (0 when absent)
+    modifiedTime: datetime  # Filesystem modification time
+    sizeBytes: int  # File size in bytes
+
+    @property
+    def displayTimestamp(self) -> str:
+        """Return a human-readable revision timestamp derived from the backup filename."""
+        if self.hasTimeComponent:
+            baseTimestamp = self.backupDate.strftime("%Y-%m-%d %H:%M:%S")
+            if self.collisionCounter > 0:
+                return f"{baseTimestamp} (#{self.collisionCounter})"
+            return baseTimestamp
+        return f"{self.backupDate.strftime('%Y-%m-%d')} (first of day)"
+
+
+@dataclass
+class BackupTidyResult:
+    """Outcome summary returned by delete_backup_files."""
+
+    deletedPaths: list[Path] = field(default_factory=list)  # Backups successfully removed
+    keptPaths: list[Path] = field(default_factory=list)  # Backups retained on disk
+    failedDeletions: list[tuple[Path, str]] = field(default_factory=list)  # (path, reason) failures
+    bytesFreed: int = 0  # Total disk space reclaimed in bytes
+
+
 # ---------------------------------------------------------------------------
 # Parsing, classification, and disk inspection helpers
 # ---------------------------------------------------------------------------
@@ -686,6 +719,221 @@ def backup_scenery_file(iniPath: Path | str, now: datetime | None = None) -> Pat
 
     shutil.copy2(sourcePath, backupPath)
     return backupPath
+
+
+def _build_backup_pattern(iniPath: Path) -> re.Pattern[str]:
+    """Build a strict anchored regex matching dated backup filenames for iniPath.
+
+    Matches only filenames produced by backup_scenery_file:
+        - <stem>_bakYYYYMMDD<suffix>
+        - <stem>_bakYYYYMMDD_HHMMSS<suffix>
+        - <stem>_bakYYYYMMDD_HHMMSS_<counter><suffix>
+    """
+    escapedStem = re.escape(iniPath.stem)
+    escapedSuffix = re.escape(iniPath.suffix or ".ini")
+    return re.compile(
+        rf"^{escapedStem}_bak(?P<date>\d{{8}})(?:_(?P<time>\d{{6}})(?:_(?P<counter>\d+))?)?{escapedSuffix}$"
+    )
+
+
+def list_backup_files(iniPath: Path | str) -> list[BackupRevision]:
+    """Discover all dated backup revisions next to iniPath, ordered newest-first.
+
+    Only regular non-symlink files matching the dated backup naming scheme for
+    iniPath are returned; the active INI file itself and unrelated files are
+    always excluded.
+
+    Parameters:
+        iniPath: Path to the active scenery_packs.ini file.
+
+    Returns:
+        List of BackupRevision objects sorted from newest revision to oldest.
+    """
+    sourcePath = Path(iniPath)
+    backupDir = sourcePath.parent
+    if not backupDir.is_dir():
+        return []
+
+    backupPattern = _build_backup_pattern(sourcePath)
+    revisionsWithKeys: list[tuple[tuple[int, int, int, int, int, str], BackupRevision]] = []
+
+    try:
+        directoryEntries = list(backupDir.iterdir())
+    except OSError:
+        return []
+
+    for candidatePath in directoryEntries:
+        if candidatePath.name == sourcePath.name:
+            continue
+        nameMatch = backupPattern.match(candidatePath.name)
+        if not nameMatch:
+            continue
+
+        # Refuse symlinks and directories so backup tidying only touches regular backup files.
+        try:
+            if candidatePath.is_symlink() or not candidatePath.is_file():
+                continue
+            fileStats = candidatePath.stat()
+        except OSError:
+            continue
+
+        datePart = nameMatch.group("date")
+        timePart = nameMatch.group("time")
+        counterPart = nameMatch.group("counter")
+
+        try:
+            if timePart is not None:
+                parsedDate = datetime.strptime(f"{datePart}_{timePart}", "%Y%m%d_%H%M%S")
+                hasTimeComponent = True
+                timeInt = int(timePart)
+            else:
+                parsedDate = datetime.strptime(datePart, "%Y%m%d")
+                hasTimeComponent = False
+                timeInt = 0
+        except ValueError:
+            # Ignore filenames with invalid calendar dates or times (e.g. 20269999).
+            continue
+
+        collisionCounter = int(counterPart) if counterPart is not None else 0
+        revision = BackupRevision(
+            path=candidatePath,
+            fileName=candidatePath.name,
+            backupDate=parsedDate,
+            hasTimeComponent=hasTimeComponent,
+            collisionCounter=collisionCounter,
+            modifiedTime=datetime.fromtimestamp(fileStats.st_mtime),
+            sizeBytes=fileStats.st_size,
+        )
+        sortKey = (
+            int(datePart),
+            1 if hasTimeComponent else 0,
+            timeInt,
+            collisionCounter,
+            fileStats.st_mtime_ns,
+            candidatePath.name,
+        )
+        revisionsWithKeys.append((sortKey, revision))
+
+    revisionsWithKeys.sort(key=lambda pair: pair[0], reverse=True)
+    return [revision for _sortKey, revision in revisionsWithKeys]
+
+
+def plan_backup_retention(
+    backupRevisions: list[BackupRevision], keepLatest: int
+) -> tuple[list[BackupRevision], list[BackupRevision]]:
+    """Split a newest-first list of backup revisions into (revisionsToKeep, revisionsToDelete).
+
+    Parameters:
+        backupRevisions: Backup revisions ordered newest-first (as returned by list_backup_files).
+        keepLatest: Non-negative number of newest revisions to retain.
+
+    Returns:
+        Tuple of (revisionsToKeep, revisionsToDelete).
+
+    Raises:
+        ValueError: If keepLatest is negative.
+    """
+    if keepLatest < 0:
+        raise ValueError(f"keepLatest must be >= 0, got {keepLatest}.")
+    if keepLatest == 0:
+        return [], list(backupRevisions)
+    return list(backupRevisions[:keepLatest]), list(backupRevisions[keepLatest:])
+
+
+def delete_backup_files(
+    iniPath: Path | str, pathsToDelete: Iterable[Path | str]
+) -> BackupTidyResult:
+    """Safely delete selected backup revisions belonging to iniPath.
+
+    Every requested path is verified against the current list_backup_files(iniPath)
+    inventory before unlinking. Any path that is not a valid dated backup for
+    iniPath (including the active INI file, symlinks, directories, or files outside
+    the Custom Scenery folder) is rejected and recorded in failedDeletions.
+
+    Parameters:
+        iniPath: Path to the active scenery_packs.ini file.
+        pathsToDelete: Backup file paths selected for deletion.
+
+    Returns:
+        BackupTidyResult detailing deletedPaths, keptPaths, failedDeletions, and bytesFreed.
+    """
+    validBackups = list_backup_files(iniPath)
+    validByResolvedPath: dict[Path, BackupRevision] = {
+        revision.path.resolve(): revision for revision in validBackups
+    }
+
+    result = BackupTidyResult()
+    deletedResolvedPaths: set[Path] = set()
+    requestedResolvedPaths: set[Path] = set()
+
+    for rawTarget in pathsToDelete:
+        targetPath = Path(rawTarget)
+        try:
+            resolvedTarget = targetPath.resolve()
+        except OSError as error:
+            result.failedDeletions.append((targetPath, f"Invalid path: {error}"))
+            continue
+
+        # Deduplicate repeated requests for the same path.
+        if resolvedTarget in requestedResolvedPaths:
+            continue
+        requestedResolvedPaths.add(resolvedTarget)
+
+        matchingRevision = validByResolvedPath.get(resolvedTarget)
+        if matchingRevision is None:
+            result.failedDeletions.append(
+                (targetPath, "Refused: path is not a valid dated backup of the target INI file.")
+            )
+            continue
+
+        try:
+            matchingRevision.path.unlink()
+        except OSError as error:
+            result.failedDeletions.append((matchingRevision.path, str(error)))
+            continue
+
+        deletedResolvedPaths.add(resolvedTarget)
+        result.deletedPaths.append(matchingRevision.path)
+        result.bytesFreed += matchingRevision.sizeBytes
+
+    result.keptPaths = [
+        revision.path
+        for revision in validBackups
+        if revision.path.resolve() not in deletedResolvedPaths
+    ]
+    return result
+
+
+def format_size_human(sizeBytes: int) -> str:
+    """Format a byte count into a compact human-readable string (B, KB, MB, GB)."""
+    if sizeBytes < 1024:
+        return f"{sizeBytes} B"
+    scaledValue = float(sizeBytes)
+    for unitLabel in ("KB", "MB", "GB"):
+        scaledValue /= 1024.0
+        if scaledValue < 1024.0 or unitLabel == "GB":
+            return f"{scaledValue:.1f} {unitLabel}"
+    return f"{sizeBytes} B"
+
+
+def format_backups_report(iniPath: Path | str, backupRevisions: list[BackupRevision]) -> str:
+    """Format a numbered human-readable listing of backup revisions for CLI display."""
+    targetPath = Path(iniPath)
+    if not backupRevisions:
+        return f"No dated backups found for {targetPath}."
+
+    totalBytes = sum(revision.sizeBytes for revision in backupRevisions)
+    outputLines = [
+        f"Backups for: {targetPath}",
+        f"Found {len(backupRevisions)} revision(s) ({format_size_human(totalBytes)} total), newest first:",
+        "",
+    ]
+    for revIndex, revision in enumerate(backupRevisions, start=1):
+        outputLines.append(
+            f"  [{revIndex:>2}] {revision.fileName}  |  {revision.displayTimestamp}  |  "
+            f"{format_size_human(revision.sizeBytes)}"
+        )
+    return "\n".join(outputLines)
 
 
 def save_scenery_file(

@@ -2,9 +2,10 @@
 """Entry point for the X-Plane 12 Scenery Manager (GUI and CLI checker).
 
 Exit codes:
-    0: Success (or CLI validation completed with zero errors).
+    0: Success (or CLI validation/tidy completed with zero errors).
     1: CLI validation completed and found one or more ERROR-level issues.
-    2: File error (missing path, directory, unreadable/oversized file) or GUI launch failure.
+    2: File/argument error (missing path, directory, unreadable/oversized file,
+       invalid revision selector, deletion failure) or GUI launch failure.
 """
 
 from __future__ import annotations
@@ -15,29 +16,39 @@ from pathlib import Path
 
 from scenery_core import (
     DEFAULT_INI_PATH,
+    BackupRevision,
     backup_scenery_file,
     check_scenery_file,
+    delete_backup_files,
+    format_backups_report,
     format_report_text,
+    format_size_human,
+    list_backup_files,
     load_scenery_file,
+    plan_backup_retention,
 )
 
 
 def parse_args(argumentList: list[str] | None = None) -> argparse.Namespace:
-    """Build and parse command-line arguments for GUI and CLI modes.
+    """Build and parse command-line arguments for GUI, validation, and backup-tidy modes.
 
     Options:
         iniPath: Optional positional path to scenery_packs.ini (defaults to DEFAULT_INI_PATH).
         --check: Run validation in terminal mode and print a summary instead of opening the GUI.
         --backup: Create a dated backup copy of scenery_packs.ini before checking or opening the GUI.
+        --tidy-backups: List or tidy dated backup .ini files in terminal mode.
+        --keep-revs N: Keep the newest N backup revisions and delete all older ones.
+        --delete-rev SPEC: Delete specific revision number(s) (1 = newest) or backup filename(s).
+        --dry-run: Preview backup tidy deletions without removing any files.
 
     Parameters:
         argumentList: Optional argument vector (defaults to sys.argv[1:] when None).
 
     Returns:
-        Parsed argparse.Namespace containing iniPath, check, and backup attributes.
+        Parsed argparse.Namespace containing all CLI option values.
     """
     parser = argparse.ArgumentParser(
-        description="Check, back up, reorder, and enable/disable X-Plane 12 scenery_packs.ini entries."
+        description="Check, back up, tidy backups, reorder, and enable/disable X-Plane 12 scenery_packs.ini entries."
     )
     # Positional option: path to the target scenery_packs.ini file.
     parser.add_argument(
@@ -57,6 +68,41 @@ def parse_args(argumentList: list[str] | None = None) -> argparse.Namespace:
         "--backup",
         action="store_true",
         help="Create a dated backup of scenery_packs.ini (used with --check or before opening UI).",
+    )
+    # Flag option: inspect or clean up dated backup .ini files in terminal mode.
+    parser.add_argument(
+        "--tidy-backups",
+        dest="tidyBackups",
+        action="store_true",
+        help="List or tidy dated backup .ini files next to scenery_packs.ini.",
+    )
+    # Value option: retain only the N newest backup revisions and delete older revisions.
+    parser.add_argument(
+        "--keep-revs",
+        dest="keepRevs",
+        type=int,
+        default=None,
+        metavar="N",
+        help="Keep the newest N backup revisions and delete older ones (implies --tidy-backups).",
+    )
+    # Repeatable option: delete specific backup revision numbers (1 = newest) or filenames.
+    parser.add_argument(
+        "--delete-rev",
+        dest="deleteRevs",
+        action="append",
+        default=[],
+        metavar="REV",
+        help=(
+            "Delete specific backup revision number(s) (1 = newest) or backup filename(s); "
+            "accepts comma-separated values or repeated flags (implies --tidy-backups)."
+        ),
+    )
+    # Flag option: preview tidy actions without modifying disk.
+    parser.add_argument(
+        "--dry-run",
+        dest="dryRun",
+        action="store_true",
+        help="Preview which backup revisions would be kept or deleted without deleting files.",
     )
     return parser.parse_args(argumentList)
 
@@ -80,14 +126,147 @@ def _validate_target_file(iniPath: Path) -> str | None:
     return None
 
 
+def _resolve_delete_selectors(
+    backupRevisions: list[BackupRevision], rawSelectors: list[str]
+) -> tuple[list[BackupRevision], str | None]:
+    """Resolve CLI --delete-rev revision numbers or filenames into BackupRevision objects.
+
+    Parameters:
+        backupRevisions: Newest-first list of available backup revisions.
+        rawSelectors: Values supplied via --delete-rev (may include comma-separated items).
+
+    Returns:
+        Tuple of (matchedRevisions, errorMessage). On error, matchedRevisions is empty.
+    """
+    byFileName = {revision.fileName: revision for revision in backupRevisions}
+    selectedPaths: set[Path] = set()
+    selectedRevisions: list[BackupRevision] = []
+
+    tokens: list[str] = []
+    for rawItem in rawSelectors:
+        for piece in rawItem.split(","):
+            cleanedToken = piece.strip()
+            if cleanedToken:
+                tokens.append(cleanedToken)
+
+    if not tokens:
+        return [], "Error: --delete-rev requires at least one revision number or filename."
+
+    for selectorToken in tokens:
+        matchedRevision: BackupRevision | None = None
+        if selectorToken.isdigit():
+            revNumber = int(selectorToken)
+            if 1 <= revNumber <= len(backupRevisions):
+                matchedRevision = backupRevisions[revNumber - 1]
+            else:
+                return [], (
+                    f"Error: revision #{revNumber} is out of range "
+                    f"(valid revisions: 1..{len(backupRevisions)})."
+                )
+        else:
+            matchedRevision = byFileName.get(selectorToken)
+            if matchedRevision is None:
+                return [], f"Error: backup file not found in revisions: '{selectorToken}'"
+
+        if matchedRevision.path not in selectedPaths:
+            selectedPaths.add(matchedRevision.path)
+            selectedRevisions.append(matchedRevision)
+
+    return selectedRevisions, None
+
+
+def _run_tidy_backups_cli(
+    iniPath: Path,
+    keepRevs: int | None,
+    deleteRevs: list[str],
+    dryRun: bool,
+) -> int:
+    """Execute CLI backup listing or tidying and print a clear summary.
+
+    Returns:
+        Exit code 0 on success, or 2 on invalid arguments or deletion errors.
+    """
+    if iniPath.is_dir():
+        print(_validate_target_file(iniPath), file=sys.stderr)
+        return 2
+    if not iniPath.parent.is_dir():
+        print(f"Error: directory not found: {iniPath.parent}", file=sys.stderr)
+        return 2
+    if keepRevs is not None and deleteRevs:
+        print("Error: use either --keep-revs or --delete-rev, not both.", file=sys.stderr)
+        return 2
+    if keepRevs is not None and keepRevs < 0:
+        print(f"Error: --keep-revs must be >= 0 (got {keepRevs}).", file=sys.stderr)
+        return 2
+
+    backupRevisions = list_backup_files(iniPath)
+    if not backupRevisions:
+        print(format_backups_report(iniPath, backupRevisions))
+        return 0
+
+    # No retention or deletion option supplied: print the numbered revision list.
+    if keepRevs is None and not deleteRevs:
+        print(format_backups_report(iniPath, backupRevisions))
+        return 0
+
+    revisionsToDelete: list[BackupRevision]
+    revisionsToKeep: list[BackupRevision]
+    if keepRevs is not None:
+        revisionsToKeep, revisionsToDelete = plan_backup_retention(backupRevisions, keepRevs)
+    else:
+        revisionsToDelete, selectorError = _resolve_delete_selectors(backupRevisions, deleteRevs)
+        if selectorError:
+            print(selectorError, file=sys.stderr)
+            return 2
+        deletePathSet = {revision.path for revision in revisionsToDelete}
+        revisionsToKeep = [
+            revision for revision in backupRevisions if revision.path not in deletePathSet
+        ]
+
+    if not revisionsToDelete:
+        print(
+            f"Nothing to delete — all {len(backupRevisions)} backup revision(s) "
+            "are already within your selection."
+        )
+        return 0
+
+    plannedBytes = sum(revision.sizeBytes for revision in revisionsToDelete)
+    if dryRun:
+        print(
+            f"[DRY RUN] Would delete {len(revisionsToDelete)} revision(s) "
+            f"({format_size_human(plannedBytes)}) and keep {len(revisionsToKeep)} revision(s):"
+        )
+        for revision in revisionsToDelete:
+            print(f"  DELETE  {revision.fileName} ({revision.displayTimestamp})")
+        for revision in revisionsToKeep:
+            print(f"  KEEP    {revision.fileName} ({revision.displayTimestamp})")
+        return 0
+
+    tidyResult = delete_backup_files(iniPath, [revision.path for revision in revisionsToDelete])
+    print(
+        f"Deleted {len(tidyResult.deletedPaths)} backup revision(s) "
+        f"({format_size_human(tidyResult.bytesFreed)} freed); "
+        f"{len(tidyResult.keptPaths)} revision(s) kept."
+    )
+    for deletedPath in tidyResult.deletedPaths:
+        print(f"  DELETED  {deletedPath.name}")
+
+    if tidyResult.failedDeletions:
+        for failedPath, reason in tidyResult.failedDeletions:
+            print(f"Error: failed to delete {failedPath.name}: {reason}", file=sys.stderr)
+        return 2
+
+    return 0
+
+
 def main(argumentList: list[str] | None = None) -> int:
-    """Run the Scenery Manager CLI backup/validation flow or launch the Tkinter desktop GUI.
+    """Run the Scenery Manager CLI backup/tidy/validation flow or launch the Tkinter desktop GUI.
 
     Parameters:
         argumentList: Optional argument vector for testing or programmatic invocation.
 
     Returns:
-        Process exit code (0 = ok, 1 = validation errors, 2 = I/O or launch error).
+        Process exit code (0 = ok, 1 = validation errors, 2 = I/O, argument, or launch error).
     """
     parsedArgs = parse_args(argumentList)
     iniPath = Path(parsedArgs.iniPath)
@@ -103,6 +282,21 @@ def main(argumentList: list[str] | None = None) -> int:
             print(f"Error: failed to create backup: {error}", file=sys.stderr)
             return 2
         print(f"Backup created: {backupPath}")
+
+    shouldTidyBackups = (
+        parsedArgs.tidyBackups
+        or parsedArgs.keepRevs is not None
+        or bool(parsedArgs.deleteRevs)
+    )
+    if shouldTidyBackups:
+        tidyExitCode = _run_tidy_backups_cli(
+            iniPath=iniPath,
+            keepRevs=parsedArgs.keepRevs,
+            deleteRevs=parsedArgs.deleteRevs,
+            dryRun=parsedArgs.dryRun,
+        )
+        if tidyExitCode != 0 or not parsedArgs.check:
+            return tidyExitCode
 
     if parsedArgs.check:
         validationError = _validate_target_file(iniPath)
