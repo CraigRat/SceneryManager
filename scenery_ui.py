@@ -9,7 +9,7 @@ from tkinter import filedialog, messagebox, ttk
 from typing import Callable
 
 from scenery_core import (
-    DEFAULT_INI_PATH,
+    APP_VERSION,
     BackupRevision,
     BackupTidyResult,
     Category,
@@ -27,6 +27,8 @@ from scenery_core import (
     list_backup_files,
     load_scenery_file,
     plan_backup_retention,
+    resolve_initial_ini_path,
+    save_ini_path_config,
     save_scenery_file,
     sort_entries,
 )
@@ -59,8 +61,8 @@ TIDY_DIALOG_GEOMETRY = "840x480"
 TIDY_DIALOG_MIN_WIDTH = 700
 TIDY_DIALOG_MIN_HEIGHT = 380
 
-# Base window title (prefixed with '*' when unsaved changes exist).
-APP_TITLE = "X-Plane 12 Scenery Manager"
+# Base window title including version string (prefixed with '*' when unsaved changes exist).
+APP_TITLE = f"X-Plane 12 Scenery Manager v{APP_VERSION}"
 
 # KDE Breeze Dark color palette options for all Tk and ttk widgets.
 THEME_PALETTE = {
@@ -91,11 +93,17 @@ class SceneryManagerApp:
     """Main Tkinter application window for managing X-Plane 12 scenery_packs.ini."""
 
     def __init__(self, rootWindow: tk.Tk, iniPath: Path | None = None) -> None:
-        """Initialize application state, styling, widgets, shortcuts, and load initial INI if valid.
+        """Initialize application state, styling, widgets, shortcuts, and resolve initial INI path.
+
+        Resolution order:
+            1. Explicit iniPath argument
+            2. Remembered path loaded from the user's config file
+            3. Auto-detected X-Plane 12 installation path
+            4. Interactive browse prompt when not found in expected locations
 
         Parameters:
             rootWindow: Root Tkinter window instance.
-            iniPath: Optional initial scenery_packs.ini file path (defaults to DEFAULT_INI_PATH).
+            iniPath: Optional explicit scenery_packs.ini file path.
         """
         self.root = rootWindow
         self.root.title(APP_TITLE)
@@ -113,8 +121,11 @@ class SceneryManagerApp:
         self._treeItemToEntryIndex: dict[str, int] = {}
         self._issueItemToEntryIndex: dict[str, int | None] = {}
 
+        # Resolve initial scenery_packs.ini from CLI arg, saved config, or auto-detection.
+        resolvedPath, pathSource = resolve_initial_ini_path(explicitPath=iniPath)
+
         # Reactive Tk variables bound to toolbar inputs and status bar.
-        self.iniPathVar = tk.StringVar(value=str(iniPath or DEFAULT_INI_PATH))
+        self.iniPathVar = tk.StringVar(value=str(resolvedPath) if resolvedPath else "")
         self.searchQueryVar = tk.StringVar()
         self.categoryFilterVar = tk.StringVar(value=CATEGORY_FILTER_ALL)
         self.severityFilterVar = tk.StringVar(value="All")
@@ -124,12 +135,21 @@ class SceneryManagerApp:
         self._build_layout()
         self._bind_shortcuts()
 
-        # Automatically load the initial file if it exists as a regular file.
-        initialTargetPath = Path(self.iniPathVar.get())
-        if initialTargetPath.is_file():
-            self.load_file(initialTargetPath)
-        elif initialTargetPath.is_dir():
-            self._update_status(f"Path is a directory (select scenery_packs.ini): {initialTargetPath}")
+        # Load the resolved file if available, or prompt the user to browse on first run.
+        if resolvedPath is not None and resolvedPath.is_file():
+            self.load_file(resolvedPath)
+            if pathSource == "autodetected":
+                self._update_status(f"Auto-detected {resolvedPath}")
+        elif resolvedPath is not None and resolvedPath.is_dir():
+            self._update_status(f"Path is a directory (select scenery_packs.ini): {resolvedPath}")
+        elif pathSource == "explicit" and resolvedPath is not None:
+            self._update_status(f"File not found: {resolvedPath} — click Browse... to select it.")
+            self.root.after(120, lambda: self._prompt_for_initial_file(missingExplicitPath=resolvedPath))
+        else:
+            self._update_status(
+                "Could not auto-detect scenery_packs.ini — click Browse... to select it."
+            )
+            self.root.after(120, self._prompt_for_initial_file)
 
     def _configure_styles(self) -> None:
         """Configure the ttk theme and widget style options using THEME_PALETTE."""
@@ -670,10 +690,31 @@ class SceneryManagerApp:
             return
         self.load_file(Path(rawPathText))
 
+    def _prompt_for_initial_file(self, missingExplicitPath: Path | None = None) -> None:
+        """Prompt the user to browse for scenery_packs.ini when auto-detection does not find one."""
+        if missingExplicitPath is not None:
+            promptBody = (
+                f"Could not find:\n{missingExplicitPath}\n\n"
+                "Would you like to browse for your X-Plane 12 scenery_packs.ini file now?"
+            )
+        else:
+            promptBody = (
+                "Could not automatically find X-Plane 12's scenery_packs.ini in the expected locations.\n\n"
+                "Would you like to browse for your scenery_packs.ini file now?\n"
+                "(Your selection will be remembered for next time.)"
+            )
+        shouldBrowse = messagebox.askyesno("Locate scenery_packs.ini", promptBody, parent=self.root)
+        if shouldBrowse:
+            self._browse_file()
+
     def _browse_file(self) -> None:
         """Open a file chooser dialog to pick a scenery_packs.ini file."""
-        currentPath = Path(self.iniPathVar.get().strip() or str(DEFAULT_INI_PATH))
-        initialDir = currentPath.parent if currentPath.parent.exists() else Path.home()
+        rawCurrentPath = self.iniPathVar.get().strip()
+        if rawCurrentPath:
+            currentPath = Path(rawCurrentPath)
+            initialDir = currentPath.parent if currentPath.parent.exists() else Path.home()
+        else:
+            initialDir = Path.home()
         selectedFilePath = filedialog.askopenfilename(
             title="Select X-Plane scenery_packs.ini",
             initialdir=str(initialDir),
@@ -714,6 +755,7 @@ class SceneryManagerApp:
 
         self.sceneryFile = loadedFile
         self.iniPathVar.set(str(targetPath))
+        save_ini_path_config(targetPath)
         self.undoStack.clear()
         self.savedUndoDepth = 0
         self.hasUnsavedChanges = False
@@ -743,11 +785,17 @@ class SceneryManagerApp:
 
     def _open_tidy_backups_dialog(self) -> None:
         """Open the modal Tidy Backups dialog for the current scenery_packs.ini path."""
-        targetPath = (
-            self.sceneryFile.path
-            if self.sceneryFile
-            else Path(self.iniPathVar.get().strip() or str(DEFAULT_INI_PATH))
-        )
+        if self.sceneryFile:
+            targetPath = self.sceneryFile.path
+        else:
+            rawPathText = self.iniPathVar.get().strip()
+            if not rawPathText:
+                messagebox.showwarning(
+                    "No File Selected",
+                    "Select or load a scenery_packs.ini file first.",
+                )
+                return
+            targetPath = Path(rawPathText)
         if targetPath.is_dir():
             messagebox.showwarning(
                 "Invalid Path",

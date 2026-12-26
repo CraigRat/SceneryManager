@@ -40,6 +40,17 @@ Or specify a different file path:
 ./launch_ui.sh "/path/to/Custom Scenery/scenery_packs.ini"
 ```
 
+On startup, the app resolves `scenery_packs.ini` in this order:
+1. Explicit CLI path argument (if provided)
+2. Last used path remembered in `scenery_manager_config.json` (excluded from git)
+3. Auto-detected X-Plane 12 installation (via X-Plane's `x-plane_install_12.txt` and common standalone/Steam paths on Linux, macOS, and Windows)
+4. Interactive file-picker prompt in the GUI if not found automatically
+
+### Print Version
+```bash
+python3 main.py --version
+```
+
 ### CLI Check Only
 ```bash
 python3 main.py --check
@@ -90,3 +101,7 @@ Use **Tidy Backups...** in the GUI (or `--tidy-backups` / `--keep-revs` / `--del
 ```bash
 pytest
 ```
+
+## License
+
+Licensed under the **GNU General Public License v3.0 (GPL-3.0)**. See [LICENSE](LICENSE) for full terms.

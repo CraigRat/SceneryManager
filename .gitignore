@@ -27,6 +27,10 @@ venv/
 env/
 .env
 
+# Local user configuration (remembered scenery_packs.ini path)
+scenery_manager_config.json
+.scenery_cfg_*.tmp
+
 # Editors & OS
 .vscode/
 .idea/

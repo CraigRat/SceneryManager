@@ -14,22 +14,34 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 import main as cliMain
 import scenery_core
 from scenery_core import (
+    APP_VERSION,
     EUROPE_BRIDGE_O4XP,
     EUROPE_BRIDGE_XP12,
     Category,
     DiskStatus,
     Severity,
     add_unlisted_folder,
+    autodetect_scenery_ini_path,
     backup_scenery_file,
     check_scenery_file,
     classify_by_name,
     delete_backup_files,
+    format_xp12_libs_hint,
     list_backup_files,
+    load_saved_ini_path,
     load_scenery_file,
     plan_backup_retention,
+    resolve_initial_ini_path,
+    save_ini_path_config,
     save_scenery_file,
     sort_entries,
 )
+
+
+@pytest.fixture(autouse=True)
+def _isolate_config_file(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Redirect DEFAULT_CONFIG_PATH to a temporary file so tests never touch workspace config."""
+    monkeypatch.setattr(scenery_core, "DEFAULT_CONFIG_PATH", tmp_path / "isolated_config.json")
 
 
 def _make_pack(
@@ -55,6 +67,7 @@ def _write_ini(
     headerLines: list[str] | None = None,
 ) -> Path:
     """Write a scenery_packs.ini file inside customSceneryDir with the given header and body."""
+    customSceneryDir.mkdir(parents=True, exist_ok=True)
     iniPath = customSceneryDir / "scenery_packs.ini"
     resolvedHeader = headerLines if headerLines is not None else ["I", "1000 Version", "SCENERY", ""]
     iniPath.write_bytes((newline.join(resolvedHeader + bodyLines) + newline).encode("utf-8"))
@@ -565,3 +578,152 @@ def test_cli_tidy_backups_list_keep_revs_delete_rev_and_dry_run(
     negativeCode = cliMain.main(["--keep-revs", "-2", str(iniPath)])
     assert negativeCode == 2
     assert ">= 0" in capsys.readouterr().err
+
+
+# ---------------------------------------------------------------------------
+# Version string, config persistence, path auto-detection, and OS hint tests
+# ---------------------------------------------------------------------------
+
+
+def test_config_save_load_and_malformed_config_handling(tmp_path: Path) -> None:
+    """Verify iniPath config persistence round-trips cleanly and tolerates corrupted JSON."""
+    configFile = tmp_path / "scenery_manager_config.json"
+    iniPath = tmp_path / "Custom Scenery" / "scenery_packs.ini"
+    iniPath.parent.mkdir(parents=True)
+    iniPath.write_text("I\n1000 Version\nSCENERY\n", encoding="utf-8")
+
+    assert load_saved_ini_path(configPath=configFile) is None
+
+    writtenPath = save_ini_path_config(iniPath, configPath=configFile)
+    assert writtenPath == configFile
+    assert load_saved_ini_path(configPath=configFile) == iniPath
+
+    # Corrupted JSON or invalid schema returns None without crashing.
+    configFile.write_text("{not valid json", encoding="utf-8")
+    assert load_saved_ini_path(configPath=configFile) is None
+
+    configFile.write_text('{"iniPath": 12345}', encoding="utf-8")
+    assert load_saved_ini_path(configPath=configFile) is None
+
+
+def test_autodetect_and_resolve_initial_ini_path_priority(tmp_path: Path) -> None:
+    """Verify path auto-detection (pointer file & standard paths) and resolution priority order."""
+    fakeHome = tmp_path / "fake_home"
+    fakeHome.mkdir()
+    configFile = tmp_path / "config.json"
+
+    # 1. Nothing exists -> not_found.
+    missingPath, missingSource = resolve_initial_ini_path(
+        configPath=configFile, homeDir=fakeHome, platformName="linux"
+    )
+    assert missingPath is None
+    assert missingSource == "not_found"
+
+    # 2. Standard standalone install under home is auto-detected.
+    homeIni = _write_ini(
+        fakeHome / "X-Plane 12" / "Custom Scenery", ["SCENERY_PACK *GLOBAL_AIRPORTS*"]
+    )
+    detectedPath = autodetect_scenery_ini_path(homeDir=fakeHome, platformName="linux")
+    assert detectedPath == homeIni
+
+    resolvedAuto, autoSource = resolve_initial_ini_path(
+        configPath=configFile, homeDir=fakeHome, platformName="linux"
+    )
+    assert resolvedAuto == homeIni
+    assert autoSource == "autodetected"
+
+    # 3. X-Plane's x-plane_install_12.txt pointer file takes precedence over generic paths.
+    pointerInstallDir = tmp_path / "CustomDrive" / "X-Plane 12"
+    pointerIni = _write_ini(
+        pointerInstallDir / "Custom Scenery", ["SCENERY_PACK *GLOBAL_AIRPORTS*"]
+    )
+    pointerFile = fakeHome / ".x-plane" / "x-plane_install_12.txt"
+    pointerFile.parent.mkdir(parents=True)
+    pointerFile.write_text(f"{pointerInstallDir}\n", encoding="utf-8")
+    assert autodetect_scenery_ini_path(homeDir=fakeHome, platformName="linux") == pointerIni
+
+    # 4. Remembered config path takes precedence over auto-detection when it exists.
+    rememberedIni = _write_ini(
+        tmp_path / "Remembered" / "Custom Scenery", ["SCENERY_PACK *GLOBAL_AIRPORTS*"]
+    )
+    save_ini_path_config(rememberedIni, configPath=configFile)
+    resolvedConfig, configSource = resolve_initial_ini_path(
+        configPath=configFile, homeDir=fakeHome, platformName="linux"
+    )
+    assert resolvedConfig == rememberedIni
+    assert configSource == "config"
+
+    # 5. Stale/deleted remembered path falls back cleanly to auto-detection.
+    rememberedIni.unlink()
+    resolvedFallback, fallbackSource = resolve_initial_ini_path(
+        configPath=configFile, homeDir=fakeHome, platformName="linux"
+    )
+    assert resolvedFallback == pointerIni
+    assert fallbackSource == "autodetected"
+
+    # 6. Explicit path always takes highest priority.
+    explicitTarget = tmp_path / "explicit.ini"
+    resolvedExplicit, explicitSource = resolve_initial_ini_path(
+        explicitPath=explicitTarget,
+        configPath=configFile,
+        homeDir=fakeHome,
+        platformName="linux",
+    )
+    assert resolvedExplicit == explicitTarget
+    assert explicitSource == "explicit"
+
+
+def test_cli_version_and_remembered_config_path(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Verify --version prints APP_VERSION and CLI remembers/uses the saved iniPath."""
+    with pytest.raises(SystemExit) as exitInfo:
+        cliMain.main(["--version"])
+    assert exitInfo.value.code == 0
+    assert APP_VERSION in capsys.readouterr().out
+
+    # First run with explicit path saves it to the isolated config file.
+    customSceneryDir = tmp_path / "Custom Scenery"
+    cleanIni = _write_ini(customSceneryDir, ["SCENERY_PACK *GLOBAL_AIRPORTS*"])
+    assert cliMain.main(["--check", str(cleanIni)]) == 0
+    capsys.readouterr()
+    assert load_saved_ini_path() == cleanIni
+
+    # Second run with no positional path loads the remembered path automatically.
+    assert cliMain.main(["--check"]) == 0
+    secondOut = capsys.readouterr().out
+    assert str(cleanIni) in secondOut
+    assert "All checks passed" in secondOut
+
+
+def test_os_aware_xp12_libs_hint_for_linux_mac_and_windows(tmp_path: Path) -> None:
+    """Verify missing XP12_libs hint adapts to OS and detects actual .bat/.sh scripts when present."""
+    customSceneryDir = tmp_path / "Custom Scenery"
+    simHeavenLibDir = _make_pack(customSceneryDir, "simHeaven_X-WORLD-Pro_Library", library=True)
+    iniPath = _write_ini(
+        customSceneryDir,
+        [
+            "SCENERY_PACK *GLOBAL_AIRPORTS*",
+            "SCENERY_PACK Custom Scenery/simHeaven_X-WORLD-Pro_Library/",
+        ],
+    )
+
+    sceneryFile = load_scenery_file(iniPath)
+
+    # Default hints mention both Linux/macOS and Windows scripts with OS-appropriate lead.
+    linuxReport = check_scenery_file(sceneryFile, platformName="linux")
+    linuxIssue = next(issue for issue in linuxReport.issues if issue.code == "missing_xp12_libs")
+    assert "install_XWP_Linux_Mac.sh" in linuxIssue.message
+    assert "set_link_WIN.bat" in linuxIssue.message
+    assert linuxIssue.message.index("install_XWP_Linux_Mac.sh") < linuxIssue.message.index("Windows")
+
+    winReport = check_scenery_file(sceneryFile, platformName="win32")
+    winIssue = next(issue for issue in winReport.issues if issue.code == "missing_xp12_libs")
+    assert "set_link_WIN.bat" in winIssue.message
+    assert "install_XWP_Linux_Mac.sh" in winIssue.message
+    assert winIssue.message.index("set_link_WIN.bat") < winIssue.message.index("Linux/macOS")
+
+    # When an actual custom .bat script exists in the folder, the Windows hint names it directly.
+    (simHeavenLibDir / "install_XWP_Win.bat").write_text("@echo off\n", encoding="utf-8")
+    detectedWinHint = format_xp12_libs_hint(simHeavenLibDir, platformName="win32")
+    assert detectedWinHint.startswith("Run install_XWP_Win.bat inside that folder")

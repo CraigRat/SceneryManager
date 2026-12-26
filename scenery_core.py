@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import json
 import os
 import re
 import shutil
+import sys
 import tempfile
 from dataclasses import dataclass, field
 from datetime import datetime
@@ -13,11 +15,19 @@ from pathlib import Path
 from typing import Iterable
 
 # ---------------------------------------------------------------------------
-# Configuration constants and pattern options
+# Application version and configuration constants
 # ---------------------------------------------------------------------------
 
-# Default location of X-Plane 12's scenery configuration file on the local system.
-DEFAULT_INI_PATH = Path("/home/craigrat/X-Plane 12/Custom Scenery/scenery_packs.ini")
+# Semantic version string shared by the GUI title and CLI --version output.
+__version__ = "1.0.0"
+APP_VERSION = __version__
+
+# Cross-platform fallback path for X-Plane 12's scenery_packs.ini when auto-detection finds nothing.
+DEFAULT_INI_PATH = Path.home() / "X-Plane 12" / "Custom Scenery" / "scenery_packs.ini"
+
+# Local JSON config file used to remember the user's selected scenery_packs.ini path.
+CONFIG_FILE_NAME = "scenery_manager_config.json"
+DEFAULT_CONFIG_PATH = Path(__file__).resolve().parent / CONFIG_FILE_NAME
 
 # Special X-Plane 12 virtual entry representing all built-in global airports.
 GLOBAL_AIRPORTS_TOKEN = "*GLOBAL_AIRPORTS*"
@@ -327,6 +337,314 @@ class BackupTidyResult:
     keptPaths: list[Path] = field(default_factory=list)  # Backups retained on disk
     failedDeletions: list[tuple[Path, str]] = field(default_factory=list)  # (path, reason) failures
     bytesFreed: int = 0  # Total disk space reclaimed in bytes
+
+
+# ---------------------------------------------------------------------------
+# User config persistence and X-Plane 12 path auto-detection
+# ---------------------------------------------------------------------------
+
+
+def get_fallback_user_config_path(platformName: str | None = None) -> Path:
+    """Return a writable per-user config file path when the app directory is read-only.
+
+    Parameters:
+        platformName: Optional sys.platform override for cross-platform testing.
+
+    Returns:
+        Platform-appropriate path to scenery_manager_config.json inside user config space.
+    """
+    activePlatform = platformName or sys.platform
+    if activePlatform.startswith("win"):
+        appDataDir = os.environ.get("APPDATA")
+        baseDir = Path(appDataDir) if appDataDir else (Path.home() / "AppData" / "Roaming")
+        return baseDir / "SceneryManager" / CONFIG_FILE_NAME
+    if activePlatform == "darwin":
+        return Path.home() / "Library" / "Application Support" / "SceneryManager" / CONFIG_FILE_NAME
+    xdgConfigHome = os.environ.get("XDG_CONFIG_HOME")
+    baseDir = Path(xdgConfigHome) if xdgConfigHome else (Path.home() / ".config")
+    return baseDir / "scenery-manager" / CONFIG_FILE_NAME
+
+
+def _read_ini_path_from_json(configFilePath: Path) -> Path | None:
+    """Read and validate the stored 'iniPath' value from a JSON config file, returning None on error."""
+    try:
+        if not configFilePath.is_file():
+            return None
+        parsedData = json.loads(configFilePath.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError, ValueError):
+        return None
+
+    if not isinstance(parsedData, dict):
+        return None
+    storedPath = parsedData.get("iniPath")
+    if not isinstance(storedPath, str) or not storedPath.strip():
+        return None
+    return Path(storedPath.strip())
+
+
+def load_saved_ini_path(
+    configPath: Path | None = None,
+    platformName: str | None = None,
+) -> Path | None:
+    """Load the user's remembered scenery_packs.ini path from the config file.
+
+    Checks the primary config path first, and when no explicit configPath override
+    is given, also checks the per-user fallback config location.
+
+    Parameters:
+        configPath: Optional explicit config JSON path (defaults to DEFAULT_CONFIG_PATH).
+        platformName: Optional sys.platform override for fallback resolution.
+
+    Returns:
+        Remembered Path if present in config, or None if missing/malformed.
+    """
+    primaryConfigPath = Path(configPath) if configPath is not None else DEFAULT_CONFIG_PATH
+    savedPath = _read_ini_path_from_json(primaryConfigPath)
+    if savedPath is not None:
+        return savedPath
+
+    if configPath is None:
+        fallbackConfigPath = get_fallback_user_config_path(platformName=platformName)
+        if fallbackConfigPath != primaryConfigPath:
+            return _read_ini_path_from_json(fallbackConfigPath)
+
+    return None
+
+
+def _write_json_atomic(targetPath: Path, payload: dict[str, str]) -> None:
+    """Atomically write a JSON dictionary to targetPath, creating parent directories if needed."""
+    targetPath.parent.mkdir(parents=True, exist_ok=True)
+    serializedJson = json.dumps(payload, indent=2) + "\n"
+    tempFileDescriptor, tempFilePath = tempfile.mkstemp(
+        prefix=".scenery_cfg_",
+        suffix=".tmp",
+        dir=str(targetPath.parent),
+    )
+    try:
+        with os.fdopen(tempFileDescriptor, "w", encoding="utf-8") as tempFile:
+            tempFile.write(serializedJson)
+        os.replace(tempFilePath, targetPath)
+    except Exception:
+        if os.path.exists(tempFilePath):
+            os.unlink(tempFilePath)
+        raise
+
+
+def save_ini_path_config(
+    iniPath: Path | str,
+    configPath: Path | None = None,
+    platformName: str | None = None,
+) -> Path | None:
+    """Persist the user's chosen scenery_packs.ini path to the JSON config file.
+
+    Writes atomically to DEFAULT_CONFIG_PATH (or explicit configPath). If the app
+    directory is read-only and no explicit configPath was specified, falls back to
+    the per-user config directory. Never raises on filesystem write failure.
+
+    Parameters:
+        iniPath: Scenery INI file path to remember.
+        configPath: Optional explicit config JSON path (defaults to DEFAULT_CONFIG_PATH).
+        platformName: Optional sys.platform override for fallback resolution.
+
+    Returns:
+        Path to the config file written, or None if writing failed.
+    """
+    normalizedPath = str(Path(iniPath).expanduser())
+    payload = {"iniPath": normalizedPath}
+    primaryConfigPath = Path(configPath) if configPath is not None else DEFAULT_CONFIG_PATH
+
+    try:
+        _write_json_atomic(primaryConfigPath, payload)
+        return primaryConfigPath
+    except OSError:
+        if configPath is not None:
+            return None
+
+    fallbackConfigPath = get_fallback_user_config_path(platformName=platformName)
+    try:
+        _write_json_atomic(fallbackConfigPath, payload)
+        return fallbackConfigPath
+    except OSError:
+        return None
+
+
+def _read_xplane_install_pointer_files(homeDir: Path, platformName: str) -> list[Path]:
+    """Read X-Plane 12's own x-plane_install_12.txt pointer file(s) for install directories."""
+    pointerFiles: list[Path] = []
+    if platformName.startswith("win"):
+        localAppData = os.environ.get("LOCALAPPDATA")
+        if localAppData:
+            pointerFiles.append(Path(localAppData) / "x-plane_install_12.txt")
+        pointerFiles.append(homeDir / "AppData" / "Local" / "x-plane_install_12.txt")
+    elif platformName == "darwin":
+        pointerFiles.append(homeDir / "Library" / "Preferences" / "x-plane_install_12.txt")
+    else:
+        pointerFiles.append(homeDir / ".x-plane" / "x-plane_install_12.txt")
+
+    discoveredIniPaths: list[Path] = []
+    seenPaths: set[str] = set()
+    for pointerPath in pointerFiles:
+        try:
+            if not pointerPath.is_file():
+                continue
+            pointerLines = pointerPath.read_text(encoding="utf-8", errors="replace").splitlines()
+        except OSError:
+            continue
+
+        for rawLine in pointerLines:
+            installDirText = rawLine.strip()
+            if not installDirText:
+                continue
+            candidateIni = Path(installDirText) / "Custom Scenery" / "scenery_packs.ini"
+            dedupeKey = str(candidateIni)
+            if dedupeKey not in seenPaths:
+                seenPaths.add(dedupeKey)
+                discoveredIniPaths.append(candidateIni)
+
+    return discoveredIniPaths
+
+
+def get_candidate_ini_paths(
+    homeDir: Path | None = None,
+    platformName: str | None = None,
+) -> list[Path]:
+    """Build an ordered list of expected X-Plane 12 scenery_packs.ini locations for this OS.
+
+    Priority order:
+        1. Install paths recorded by X-Plane 12 in x-plane_install_12.txt
+        2. Common home/Desktop standalone X-Plane 12 directories
+        3. Standard Steam library paths for the active OS
+    """
+    resolvedHome = homeDir if homeDir is not None else Path.home()
+    activePlatform = platformName or sys.platform
+
+    candidates: list[Path] = []
+    candidates.extend(_read_xplane_install_pointer_files(resolvedHome, activePlatform))
+
+    # Common standalone install directories across all operating systems.
+    candidates.extend(
+        [
+            resolvedHome / "X-Plane 12" / "Custom Scenery" / "scenery_packs.ini",
+            resolvedHome / "Desktop" / "X-Plane 12" / "Custom Scenery" / "scenery_packs.ini",
+        ]
+    )
+
+    if activePlatform.startswith("win"):
+        candidates.extend(
+            [
+                Path("C:/X-Plane 12/Custom Scenery/scenery_packs.ini"),
+                Path("D:/X-Plane 12/Custom Scenery/scenery_packs.ini"),
+                Path(
+                    "C:/Program Files (x86)/Steam/steamapps/common/X-Plane 12/"
+                    "Custom Scenery/scenery_packs.ini"
+                ),
+                Path(
+                    "C:/Program Files/Steam/steamapps/common/X-Plane 12/"
+                    "Custom Scenery/scenery_packs.ini"
+                ),
+                Path(
+                    "D:/SteamLibrary/steamapps/common/X-Plane 12/"
+                    "Custom Scenery/scenery_packs.ini"
+                ),
+            ]
+        )
+    elif activePlatform == "darwin":
+        candidates.extend(
+            [
+                Path("/Applications/X-Plane 12/Custom Scenery/scenery_packs.ini"),
+                resolvedHome
+                / "Library"
+                / "Application Support"
+                / "Steam"
+                / "steamapps"
+                / "common"
+                / "X-Plane 12"
+                / "Custom Scenery"
+                / "scenery_packs.ini",
+            ]
+        )
+    else:
+        candidates.extend(
+            [
+                resolvedHome
+                / ".local"
+                / "share"
+                / "Steam"
+                / "steamapps"
+                / "common"
+                / "X-Plane 12"
+                / "Custom Scenery"
+                / "scenery_packs.ini",
+                resolvedHome
+                / ".steam"
+                / "steam"
+                / "steamapps"
+                / "common"
+                / "X-Plane 12"
+                / "Custom Scenery"
+                / "scenery_packs.ini",
+            ]
+        )
+
+    # Preserve order while removing duplicates.
+    uniqueCandidates: list[Path] = []
+    seenCandidateKeys: set[str] = set()
+    for candidatePath in candidates:
+        candidateKey = str(candidatePath)
+        if candidateKey not in seenCandidateKeys:
+            seenCandidateKeys.add(candidateKey)
+            uniqueCandidates.append(candidatePath)
+
+    return uniqueCandidates
+
+
+def autodetect_scenery_ini_path(
+    homeDir: Path | None = None,
+    platformName: str | None = None,
+) -> Path | None:
+    """Return the first existing X-Plane 12 scenery_packs.ini found in expected locations, or None."""
+    for candidatePath in get_candidate_ini_paths(homeDir=homeDir, platformName=platformName):
+        try:
+            if candidatePath.is_file():
+                return candidatePath
+        except OSError:
+            continue
+    return None
+
+
+def resolve_initial_ini_path(
+    explicitPath: Path | str | None = None,
+    configPath: Path | None = None,
+    homeDir: Path | None = None,
+    platformName: str | None = None,
+) -> tuple[Path | None, str]:
+    """Resolve the startup scenery_packs.ini path and report where it came from.
+
+    Resolution order:
+        1. explicitPath (CLI argument, if supplied) -> source 'explicit'
+        2. Remembered path from config file (if it still exists on disk) -> source 'config'
+        3. Auto-detected X-Plane 12 install path -> source 'autodetected'
+        4. None -> source 'not_found'
+
+    Returns:
+        Tuple of (resolvedPathOrNone, sourceLabel).
+    """
+    if explicitPath is not None and str(explicitPath).strip():
+        return Path(explicitPath).expanduser(), "explicit"
+
+    savedPath = load_saved_ini_path(configPath=configPath, platformName=platformName)
+    if savedPath is not None:
+        try:
+            if savedPath.is_file():
+                return savedPath, "config"
+        except OSError:
+            pass
+
+    detectedPath = autodetect_scenery_ini_path(homeDir=homeDir, platformName=platformName)
+    if detectedPath is not None:
+        return detectedPath, "autodetected"
+
+    return None, "not_found"
 
 
 # ---------------------------------------------------------------------------
@@ -1095,7 +1413,55 @@ def _add_issue(report: CheckReport, issue: Issue) -> None:
         report.issuesByEntryIndex.setdefault(issue.entryIndex, []).append(issue)
 
 
-def check_scenery_file(sceneryFile: SceneryFile) -> CheckReport:
+def format_xp12_libs_hint(
+    simHeavenLibraryDir: Path, platformName: str | None = None
+) -> str:
+    """Build an OS-aware remediation hint for a missing simHeaven XP12_libs link.
+
+    Inspects simHeavenLibraryDir for actual Windows (.bat) or Linux/macOS (.sh)
+    link scripts when present, and mentions both platforms so cross-platform users
+    always see the right script to run.
+
+    Parameters:
+        simHeavenLibraryDir: Path to the simHeaven_X-WORLD-Pro_Library directory.
+        platformName: Optional sys.platform override for testing.
+
+    Returns:
+        Human-readable instruction sentence tailored to the active operating system.
+    """
+    activePlatform = platformName or sys.platform
+    detectedWindowsScript: str | None = None
+    detectedUnixScript: str | None = None
+
+    try:
+        childNames = sorted(child.name for child in simHeavenLibraryDir.iterdir())
+    except OSError:
+        childNames = []
+
+    for childName in childNames:
+        lowerChild = childName.lower()
+        if lowerChild.endswith(".bat") and detectedWindowsScript is None:
+            detectedWindowsScript = childName
+        elif lowerChild.endswith(".sh") and detectedUnixScript is None:
+            detectedUnixScript = childName
+
+    windowsScriptLabel = detectedWindowsScript or "set_link_WIN.bat (or install_XWP_Win.bat)"
+    unixScriptLabel = detectedUnixScript or "install_XWP_Linux_Mac.sh"
+
+    if activePlatform.startswith("win"):
+        return (
+            f"Run {windowsScriptLabel} inside that folder "
+            f"(or {unixScriptLabel} on Linux/macOS)."
+        )
+    return (
+        f"Run {unixScriptLabel} inside that folder "
+        f"(or {windowsScriptLabel} on Windows)."
+    )
+
+
+def check_scenery_file(
+    sceneryFile: SceneryFile, platformName: str | None = None
+) -> CheckReport:
     """Run file integrity, ordering, dependency, disk, and conflict checks on a SceneryFile.
 
     Checks performed:
@@ -1527,13 +1893,14 @@ def check_scenery_file(sceneryFile: SceneryFile) -> CheckReport:
                 simHeavenLibraryIndex is not None and not entries[simHeavenLibraryIndex].enabled
             )
             issueSeverity = Severity.INFO if isLibraryDisabled else Severity.ERROR
+            xp12LibsHint = format_xp12_libs_hint(simHeavenLibraryDir, platformName=platformName)
             _add_issue(
                 report,
                 Issue(
                     issueSeverity,
                     "missing_xp12_libs",
                     f"{SIMHEAVEN_LIBRARY_NAME} is missing a valid 'XP12_libs' link. "
-                    "Run install_XWP_Linux_Mac.sh inside that folder.",
+                    f"{xp12LibsHint}",
                     entryName=SIMHEAVEN_LIBRARY_NAME,
                     entryIndex=simHeavenLibraryIndex,
                 ),

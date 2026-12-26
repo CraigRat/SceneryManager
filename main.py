@@ -15,7 +15,7 @@ import sys
 from pathlib import Path
 
 from scenery_core import (
-    DEFAULT_INI_PATH,
+    APP_VERSION,
     BackupRevision,
     backup_scenery_file,
     check_scenery_file,
@@ -26,6 +26,8 @@ from scenery_core import (
     list_backup_files,
     load_scenery_file,
     plan_backup_retention,
+    resolve_initial_ini_path,
+    save_ini_path_config,
 )
 
 
@@ -33,7 +35,9 @@ def parse_args(argumentList: list[str] | None = None) -> argparse.Namespace:
     """Build and parse command-line arguments for GUI, validation, and backup-tidy modes.
 
     Options:
-        iniPath: Optional positional path to scenery_packs.ini (defaults to DEFAULT_INI_PATH).
+        iniPath: Optional positional path to scenery_packs.ini (defaults to remembered
+                 config path or auto-detected X-Plane 12 installation).
+        -V, --version: Print the application version string and exit.
         --check: Run validation in terminal mode and print a summary instead of opening the GUI.
         --backup: Create a dated backup copy of scenery_packs.ini before checking or opening the GUI.
         --tidy-backups: List or tidy dated backup .ini files in terminal mode.
@@ -50,12 +54,22 @@ def parse_args(argumentList: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description="Check, back up, tidy backups, reorder, and enable/disable X-Plane 12 scenery_packs.ini entries."
     )
+    # Version option: print application version string and exit immediately.
+    parser.add_argument(
+        "-V",
+        "--version",
+        action="version",
+        version=f"X-Plane 12 Scenery Manager {APP_VERSION}",
+    )
     # Positional option: path to the target scenery_packs.ini file.
     parser.add_argument(
         "iniPath",
         nargs="?",
-        default=str(DEFAULT_INI_PATH),
-        help=f"Path to scenery_packs.ini (default: {DEFAULT_INI_PATH})",
+        default=None,
+        help=(
+            "Path to scenery_packs.ini "
+            "(default: remembered config path or auto-detected X-Plane 12 install)"
+        ),
     )
     # Flag option: run non-interactive validation in the terminal.
     parser.add_argument(
@@ -269,28 +283,41 @@ def main(argumentList: list[str] | None = None) -> int:
         Process exit code (0 = ok, 1 = validation errors, 2 = I/O, argument, or launch error).
     """
     parsedArgs = parse_args(argumentList)
-    iniPath = Path(parsedArgs.iniPath)
-
-    if parsedArgs.backup:
-        validationError = _validate_target_file(iniPath)
-        if validationError:
-            print(validationError, file=sys.stderr)
-            return 2
-        try:
-            backupPath = backup_scenery_file(iniPath)
-        except OSError as error:
-            print(f"Error: failed to create backup: {error}", file=sys.stderr)
-            return 2
-        print(f"Backup created: {backupPath}")
-
     shouldTidyBackups = (
         parsedArgs.tidyBackups
         or parsedArgs.keepRevs is not None
         or bool(parsedArgs.deleteRevs)
     )
+    isCliAction = parsedArgs.backup or shouldTidyBackups or parsedArgs.check
+
+    resolvedPath, _pathSource = resolve_initial_ini_path(explicitPath=parsedArgs.iniPath)
+
+    if isCliAction and resolvedPath is None:
+        print(
+            "Error: could not locate scenery_packs.ini automatically. "
+            "Pass its path on the command line.",
+            file=sys.stderr,
+        )
+        return 2
+
+    if parsedArgs.backup:
+        assert resolvedPath is not None
+        validationError = _validate_target_file(resolvedPath)
+        if validationError:
+            print(validationError, file=sys.stderr)
+            return 2
+        try:
+            backupPath = backup_scenery_file(resolvedPath)
+        except OSError as error:
+            print(f"Error: failed to create backup: {error}", file=sys.stderr)
+            return 2
+        save_ini_path_config(resolvedPath)
+        print(f"Backup created: {backupPath}")
+
     if shouldTidyBackups:
+        assert resolvedPath is not None
         tidyExitCode = _run_tidy_backups_cli(
-            iniPath=iniPath,
+            iniPath=resolvedPath,
             keepRevs=parsedArgs.keepRevs,
             deleteRevs=parsedArgs.deleteRevs,
             dryRun=parsedArgs.dryRun,
@@ -299,23 +326,26 @@ def main(argumentList: list[str] | None = None) -> int:
             return tidyExitCode
 
     if parsedArgs.check:
-        validationError = _validate_target_file(iniPath)
+        assert resolvedPath is not None
+        validationError = _validate_target_file(resolvedPath)
         if validationError:
             print(validationError, file=sys.stderr)
             return 2
         try:
-            sceneryFile = load_scenery_file(iniPath)
+            sceneryFile = load_scenery_file(resolvedPath)
             validationReport = check_scenery_file(sceneryFile)
         except (OSError, ValueError) as error:
-            print(f"Error: failed to read scenery file '{iniPath}': {error}", file=sys.stderr)
+            print(f"Error: failed to read scenery file '{resolvedPath}': {error}", file=sys.stderr)
             return 2
+        save_ini_path_config(resolvedPath)
         print(format_report_text(sceneryFile, validationReport))
         return 1 if validationReport.errorCount > 0 else 0
 
     try:
         from scenery_ui import run_gui
 
-        run_gui(iniPath=iniPath)
+        explicitGuiPath = Path(parsedArgs.iniPath) if parsedArgs.iniPath else None
+        run_gui(iniPath=explicitGuiPath)
     except ImportError as error:
         print(
             f"Error: Tkinter UI could not be imported ({error}). "
