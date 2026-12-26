@@ -1,4 +1,4 @@
-"""Unit tests for scenery_core."""
+"""Unit tests for scenery_core and main CLI validation, including malformed-file robustness."""
 
 from __future__ import annotations
 
@@ -11,6 +11,8 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
+import main as cliMain
+import scenery_core
 from scenery_core import (
     EUROPE_BRIDGE_O4XP,
     EUROPE_BRIDGE_XP12,
@@ -27,24 +29,37 @@ from scenery_core import (
 )
 
 
-def _make_pack(cs_dir: Path, name: str, earth_nav: bool = False, library: bool = False) -> Path:
-    d = cs_dir / name
-    d.mkdir(parents=True, exist_ok=True)
-    if earth_nav:
-        (d / "Earth nav data").mkdir(exist_ok=True)
+def _make_pack(
+    customSceneryDir: Path,
+    packName: str,
+    earthNav: bool = False,
+    library: bool = False,
+) -> Path:
+    """Create a mock scenery pack folder inside customSceneryDir with optional markers."""
+    packDir = customSceneryDir / packName
+    packDir.mkdir(parents=True, exist_ok=True)
+    if earthNav:
+        (packDir / "Earth nav data").mkdir(exist_ok=True)
     if library:
-        (d / "library.txt").write_text("A\n800\nLIBRARY\n", encoding="utf-8")
-    return d
+        (packDir / "library.txt").write_text("A\n800\nLIBRARY\n", encoding="utf-8")
+    return packDir
 
 
-def _write_ini(cs_dir: Path, lines: list[str], newline: str = "\n") -> Path:
-    ini = cs_dir / "scenery_packs.ini"
-    header = ["I", "1000 Version", "SCENERY", ""]
-    ini.write_bytes((newline.join(header + lines) + newline).encode("utf-8"))
-    return ini
+def _write_ini(
+    customSceneryDir: Path,
+    bodyLines: list[str],
+    newline: str = "\n",
+    headerLines: list[str] | None = None,
+) -> Path:
+    """Write a scenery_packs.ini file inside customSceneryDir with the given header and body."""
+    iniPath = customSceneryDir / "scenery_packs.ini"
+    resolvedHeader = headerLines if headerLines is not None else ["I", "1000 Version", "SCENERY", ""]
+    iniPath.write_bytes((newline.join(resolvedHeader + bodyLines) + newline).encode("utf-8"))
+    return iniPath
 
 
 def test_classify_by_name_variants() -> None:
+    """Verify name-based classification across airports, simHeaven, XPME, AutoOrtho, Ortho4XP, and libraries."""
     assert classify_by_name("*GLOBAL_AIRPORTS*") == Category.GLOBAL_AIRPORTS
     assert classify_by_name("Aerosoft - LFMN Nice Cote d Azur X") == Category.CUSTOM_AIRPORT
     assert classify_by_name("X-Plane Airports - EGPR Barra") == Category.XP_AIRPORT
@@ -65,43 +80,50 @@ def test_classify_by_name_variants() -> None:
 
 
 def test_backup_creates_dated_copy_without_overwriting(tmp_path: Path) -> None:
-    cs = tmp_path / "Custom Scenery"
-    cs.mkdir()
-    ini = _write_ini(cs, ["SCENERY_PACK *GLOBAL_AIRPORTS*"])
-    ts = datetime(2026, 12, 26, 18, 45, 10)
+    """Verify backups append timestamps and numeric counters rather than overwriting existing backups."""
+    customSceneryDir = tmp_path / "Custom Scenery"
+    customSceneryDir.mkdir()
+    iniPath = _write_ini(customSceneryDir, ["SCENERY_PACK *GLOBAL_AIRPORTS*"])
+    fixedTimestamp = datetime(2026, 12, 26, 18, 45, 10)
 
-    bak1 = backup_scenery_file(ini, now=ts)
-    assert bak1.name == "scenery_packs_bak20261226.ini"
-    assert bak1.read_bytes() == ini.read_bytes()
+    firstBackup = backup_scenery_file(iniPath, now=fixedTimestamp)
+    assert firstBackup.name == "scenery_packs_bak20261226.ini"
+    assert firstBackup.read_bytes() == iniPath.read_bytes()
 
-    bak2 = backup_scenery_file(ini, now=ts)
-    assert bak2.name == "scenery_packs_bak20261226_184510.ini"
-    assert bak2.exists() and bak1.exists()
+    secondBackup = backup_scenery_file(iniPath, now=fixedTimestamp)
+    assert secondBackup.name == "scenery_packs_bak20261226_184510.ini"
+    assert secondBackup.exists() and firstBackup.exists()
 
-    bak3 = backup_scenery_file(ini, now=ts)
-    assert bak3.name == "scenery_packs_bak20261226_184510_1.ini"
+    thirdBackup = backup_scenery_file(iniPath, now=fixedTimestamp)
+    assert thirdBackup.name == "scenery_packs_bak20261226_184510_1.ini"
 
 
 def test_clean_scenery_order_passes_all_checks(tmp_path: Path) -> None:
-    cs = tmp_path / "Custom Scenery"
-    _make_pack(cs, "Aerosoft - LPFR Faro", earth_nav=True)
-    _make_pack(cs, "X-Plane Airports - EGPR Barra", earth_nav=True)
-    _make_pack(cs, "X-Plane Landmarks - Sydney", earth_nav=True)
-    _make_pack(cs, "simHeaven_X-WORLD-Pro_00-disable", earth_nav=True, library=True)
-    _make_pack(cs, "simHeaven_X-WORLD-Pro_Australia-Oceania-03-vfr", earth_nav=True)
-    _make_pack(cs, "simHeaven_X-WORLD-Pro_Australia-Oceania-04-regions", earth_nav=True, library=True)
-    _make_pack(cs, "simHeaven_X-WORLD-Pro_Australia-Oceania-09-scenery", earth_nav=True)
-    lib_dir = _make_pack(cs, "simHeaven_X-WORLD-Pro_Library", library=True)
-    default_scenery = tmp_path / "default_scenery"
-    default_scenery.mkdir()
-    os.symlink(default_scenery, lib_dir / "XP12_libs")
-    _make_pack(cs, "XPME_Overlays", earth_nav=True)
-    _make_pack(cs, "XPME_Australia_Pacific", earth_nav=True)
-    _make_pack(cs, "yAutoOrtho_Overlays", earth_nav=True)
-    _make_pack(cs, "z_ao_aus_pac", earth_nav=True)
+    """Verify a properly ordered scenery_packs.ini produces zero errors, warnings, and info notices."""
+    customSceneryDir = tmp_path / "Custom Scenery"
+    _make_pack(customSceneryDir, "Aerosoft - LPFR Faro", earthNav=True)
+    _make_pack(customSceneryDir, "X-Plane Airports - EGPR Barra", earthNav=True)
+    _make_pack(customSceneryDir, "X-Plane Landmarks - Sydney", earthNav=True)
+    _make_pack(customSceneryDir, "simHeaven_X-WORLD-Pro_00-disable", earthNav=True, library=True)
+    _make_pack(customSceneryDir, "simHeaven_X-WORLD-Pro_Australia-Oceania-03-vfr", earthNav=True)
+    _make_pack(
+        customSceneryDir,
+        "simHeaven_X-WORLD-Pro_Australia-Oceania-04-regions",
+        earthNav=True,
+        library=True,
+    )
+    _make_pack(customSceneryDir, "simHeaven_X-WORLD-Pro_Australia-Oceania-09-scenery", earthNav=True)
+    simHeavenLibDir = _make_pack(customSceneryDir, "simHeaven_X-WORLD-Pro_Library", library=True)
+    defaultSceneryDir = tmp_path / "default_scenery"
+    defaultSceneryDir.mkdir()
+    os.symlink(defaultSceneryDir, simHeavenLibDir / "XP12_libs")
+    _make_pack(customSceneryDir, "XPME_Overlays", earthNav=True)
+    _make_pack(customSceneryDir, "XPME_Australia_Pacific", earthNav=True)
+    _make_pack(customSceneryDir, "yAutoOrtho_Overlays", earthNav=True)
+    _make_pack(customSceneryDir, "z_ao_aus_pac", earthNav=True)
 
-    ini = _write_ini(
-        cs,
+    iniPath = _write_ini(
+        customSceneryDir,
         [
             "SCENERY_PACK Custom Scenery/Aerosoft - LPFR Faro/",
             "SCENERY_PACK Custom Scenery/X-Plane Airports - EGPR Barra/",
@@ -119,28 +141,29 @@ def test_clean_scenery_order_passes_all_checks(tmp_path: Path) -> None:
         ],
     )
 
-    sf = load_scenery_file(ini)
-    report = check_scenery_file(sf)
-    assert report.error_count == 0
-    assert report.warning_count == 0
-    assert report.info_count == 0
+    sceneryFile = load_scenery_file(iniPath)
+    validationReport = check_scenery_file(sceneryFile)
+    assert validationReport.errorCount == 0
+    assert validationReport.warningCount == 0
+    assert validationReport.infoCount == 0
 
 
 def test_detects_order_conflicts_and_autosort_fixes_them(tmp_path: Path) -> None:
-    cs = tmp_path / "Custom Scenery"
-    _make_pack(cs, "simHeaven_X-WORLD-Pro_Add-ons")
-    _make_pack(cs, "simHeaven_X-WORLD-Pro_Europe-01-bridges_O4XP-Mesh", earth_nav=True)
-    _make_pack(cs, "simHeaven_X-WORLD-Pro_Europe-01-bridges_XP12-Mesh", earth_nav=True)
-    _make_pack(cs, "simHeaven_X-WORLD-Pro_Europe-09-scenery", earth_nav=True)
-    _make_pack(cs, "simHeaven_X-WORLD-Pro_Europe-03-vfr", earth_nav=True)
-    _make_pack(cs, "simHeaven_X-WORLD-Pro_Library", library=True)  # missing XP12_libs
-    _make_pack(cs, "X-Plane Landmarks - Sydney", earth_nav=True)
-    _make_pack(cs, "XPME_Overlays", earth_nav=True)
-    _make_pack(cs, "z_ao_eur", earth_nav=True)
-    _make_pack(cs, "Unlisted_Airport", earth_nav=True)
+    """Verify ordering conflicts, dual Europe bridges, missing XP12_libs, and auto-sort remediation."""
+    customSceneryDir = tmp_path / "Custom Scenery"
+    _make_pack(customSceneryDir, "simHeaven_X-WORLD-Pro_Add-ons")
+    _make_pack(customSceneryDir, EUROPE_BRIDGE_O4XP, earthNav=True)
+    _make_pack(customSceneryDir, EUROPE_BRIDGE_XP12, earthNav=True)
+    _make_pack(customSceneryDir, "simHeaven_X-WORLD-Pro_Europe-09-scenery", earthNav=True)
+    _make_pack(customSceneryDir, "simHeaven_X-WORLD-Pro_Europe-03-vfr", earthNav=True)
+    _make_pack(customSceneryDir, "simHeaven_X-WORLD-Pro_Library", library=True)  # missing XP12_libs
+    _make_pack(customSceneryDir, "X-Plane Landmarks - Sydney", earthNav=True)
+    _make_pack(customSceneryDir, "XPME_Overlays", earthNav=True)
+    _make_pack(customSceneryDir, "z_ao_eur", earthNav=True)
+    _make_pack(customSceneryDir, "Unlisted_Airport", earthNav=True)
 
-    ini = _write_ini(
-        cs,
+    iniPath = _write_ini(
+        customSceneryDir,
         [
             "SCENERY_PACK Custom Scenery/simHeaven_X-WORLD-Pro_Add-ons/",
             "SCENERY_PACK Custom Scenery/z_ao_eur/",
@@ -155,41 +178,42 @@ def test_detects_order_conflicts_and_autosort_fixes_them(tmp_path: Path) -> None
         ],
     )
 
-    sf = load_scenery_file(ini)
-    report = check_scenery_file(sf)
-    codes = {i.code for i in report.issues}
+    sceneryFile = load_scenery_file(iniPath)
+    initialReport = check_scenery_file(sceneryFile)
+    issueCodes = {issue.code for issue in initialReport.issues}
 
-    assert "non_scenery_folder" in codes
-    assert "ortho_above_global" in codes
-    assert "overlay_above_global" in codes
-    assert "airport_or_landmark_below_global" in codes
-    assert "simheaven_layer_order" in codes
-    assert "dual_europe_bridges" in codes
-    assert "missing_xp12_libs" in codes
-    assert "unlisted_folders" in codes
+    assert "non_scenery_folder" in issueCodes
+    assert "ortho_above_global" in issueCodes
+    assert "overlay_above_global" in issueCodes
+    assert "airport_or_landmark_below_global" in issueCodes
+    assert "simheaven_layer_order" in issueCodes
+    assert "dual_europe_bridges" in issueCodes
+    assert "missing_xp12_libs" in issueCodes
+    assert "unlisted_folders" in issueCodes
 
-    # Auto-sort + disable one Europe bridge + disable Add-ons clears ordering & dual-bridge issues
-    sf.entries = sort_entries(sf.entries)
-    for e in sf.entries:
-        if e.name in (EUROPE_BRIDGE_XP12, "simHeaven_X-WORLD-Pro_Add-ons"):
-            e.enabled = False
-    fixed_report = check_scenery_file(sf)
-    fixed_codes = {i.code for i in fixed_report.issues}
-    assert "ortho_above_global" not in fixed_codes
-    assert "overlay_above_global" not in fixed_codes
-    assert "airport_or_landmark_below_global" not in fixed_codes
-    assert "simheaven_layer_order" not in fixed_codes
-    assert "dual_europe_bridges" not in fixed_codes
+    # Auto-sort + disable one Europe bridge + disable Add-ons clears ordering & dual-bridge issues.
+    sceneryFile.entries = sort_entries(sceneryFile.entries)
+    for entry in sceneryFile.entries:
+        if entry.name in (EUROPE_BRIDGE_XP12, "simHeaven_X-WORLD-Pro_Add-ons"):
+            entry.enabled = False
+    fixedReport = check_scenery_file(sceneryFile)
+    fixedCodes = {issue.code for issue in fixedReport.issues}
+    assert "ortho_above_global" not in fixedCodes
+    assert "overlay_above_global" not in fixedCodes
+    assert "airport_or_landmark_below_global" not in fixedCodes
+    assert "simheaven_layer_order" not in fixedCodes
+    assert "dual_europe_bridges" not in fixedCodes
 
 
 def test_offline_xpme_symlink_is_info_while_other_broken_symlink_is_warning(tmp_path: Path) -> None:
-    cs = tmp_path / "Custom Scenery"
-    cs.mkdir()
-    os.symlink(tmp_path / "not_mounted_xpme", cs / "XPME_Australia_Pacific")
-    os.symlink(tmp_path / "missing_airport", cs / "Custom_Broken_Airport")
+    """Verify unmounted XPME symlinks report INFO while other broken symlinks report WARNING."""
+    customSceneryDir = tmp_path / "Custom Scenery"
+    customSceneryDir.mkdir()
+    os.symlink(tmp_path / "not_mounted_xpme", customSceneryDir / "XPME_Australia_Pacific")
+    os.symlink(tmp_path / "missing_airport", customSceneryDir / "Custom_Broken_Airport")
 
-    ini = _write_ini(
-        cs,
+    iniPath = _write_ini(
+        customSceneryDir,
         [
             "SCENERY_PACK Custom Scenery/Custom_Broken_Airport/",
             "SCENERY_PACK *GLOBAL_AIRPORTS*",
@@ -197,21 +221,22 @@ def test_offline_xpme_symlink_is_info_while_other_broken_symlink_is_warning(tmp_
         ],
     )
 
-    sf = load_scenery_file(ini)
-    assert sf.entries[0].disk_status == DiskStatus.BROKEN_SYMLINK
-    assert sf.entries[2].disk_status == DiskStatus.BROKEN_SYMLINK_OFFLINE
+    sceneryFile = load_scenery_file(iniPath)
+    assert sceneryFile.entries[0].diskStatus == DiskStatus.BROKEN_SYMLINK
+    assert sceneryFile.entries[2].diskStatus == DiskStatus.BROKEN_SYMLINK_OFFLINE
 
-    report = check_scenery_file(sf)
-    sev_by_code = {i.code: i.severity for i in report.issues}
-    assert sev_by_code["broken_symlink"] == Severity.WARNING
-    assert sev_by_code["offline_symlink"] == Severity.INFO
+    validationReport = check_scenery_file(sceneryFile)
+    severityByCode = {issue.code: issue.severity for issue in validationReport.issues}
+    assert severityByCode["broken_symlink"] == Severity.WARNING
+    assert severityByCode["offline_symlink"] == Severity.INFO
 
 
 def test_save_preserves_disabled_state_and_crlf(tmp_path: Path) -> None:
-    cs = tmp_path / "Custom Scenery"
-    _make_pack(cs, "Aerosoft - LPFR Faro", earth_nav=True)
-    ini = _write_ini(
-        cs,
+    """Verify save_scenery_file preserves SCENERY_PACK_DISABLED flags, CRLF endings, and creates backups."""
+    customSceneryDir = tmp_path / "Custom Scenery"
+    _make_pack(customSceneryDir, "Aerosoft - LPFR Faro", earthNav=True)
+    iniPath = _write_ini(
+        customSceneryDir,
         [
             "SCENERY_PACK_DISABLED Custom Scenery/Aerosoft - LPFR Faro/",
             "SCENERY_PACK *GLOBAL_AIRPORTS*",
@@ -219,17 +244,189 @@ def test_save_preserves_disabled_state_and_crlf(tmp_path: Path) -> None:
         newline="\r\n",
     )
 
-    sf = load_scenery_file(ini)
-    assert sf.newline == "\r\n"
-    assert sf.entries[0].enabled is False
+    sceneryFile = load_scenery_file(iniPath)
+    assert sceneryFile.newline == "\r\n"
+    assert sceneryFile.entries[0].enabled is False
 
-    add_unlisted_folder(sf, "z_autoortho", enabled=True)
-    bak = save_scenery_file(sf, create_backup=True, now=datetime(2026, 12, 26, 19, 0, 0))
-    assert bak is not None and bak.exists()
+    add_unlisted_folder(sceneryFile, "z_autoortho", enabled=True)
+    backupPath = save_scenery_file(
+        sceneryFile, createBackup=True, now=datetime(2026, 12, 26, 19, 0, 0)
+    )
+    assert backupPath is not None and backupPath.exists()
 
-    raw = ini.read_bytes()
-    assert b"\r\n" in raw
-    reloaded = load_scenery_file(ini)
-    assert len(reloaded.entries) == 3
-    assert reloaded.entries[0].enabled is False
-    assert reloaded.entries[2].name == "z_autoortho"
+    rawContent = iniPath.read_bytes()
+    assert b"\r\n" in rawContent
+    reloadedFile = load_scenery_file(iniPath)
+    assert len(reloadedFile.entries) == 3
+    assert reloadedFile.entries[0].enabled is False
+    assert reloadedFile.entries[2].name == "z_autoortho"
+
+
+# ---------------------------------------------------------------------------
+# Malformed files, encoding, path edge cases, and CLI robustness tests
+# ---------------------------------------------------------------------------
+
+
+def test_empty_and_garbage_ini_files_are_handled_safely(tmp_path: Path) -> None:
+    """Verify 0-byte and completely malformed files load without crashing and emit clear issues."""
+    customSceneryDir = tmp_path / "Custom Scenery"
+    customSceneryDir.mkdir()
+
+    emptyIniPath = customSceneryDir / "empty.ini"
+    emptyIniPath.write_bytes(b"")
+    emptyFile = load_scenery_file(emptyIniPath)
+    assert emptyFile.isHeaderValid is False
+    assert emptyFile.entries == []
+    emptyReport = check_scenery_file(emptyFile)
+    emptyCodes = {issue.code for issue in emptyReport.issues}
+    assert "invalid_header" in emptyCodes
+    assert "missing_global_airports" in emptyCodes
+
+    garbageIniPath = customSceneryDir / "garbage.ini"
+    garbageIniPath.write_text("not a header\njust random text\n12345\n", encoding="utf-8")
+    garbageFile = load_scenery_file(garbageIniPath)
+    assert garbageFile.isHeaderValid is False
+    assert garbageFile.entries == []
+    assert len(garbageFile.malformedLines) == 3
+    garbageReport = check_scenery_file(garbageFile)
+    malformedIssues = [issue for issue in garbageReport.issues if issue.code == "malformed_line"]
+    assert len(malformedIssues) == 3
+    assert [issue.sourceLineNumber for issue in malformedIssues] == [1, 2, 3]
+
+
+def test_malformed_body_lines_and_missing_header_still_parse_valid_entries(tmp_path: Path) -> None:
+    """Verify bare directives, typos, and stray comments are reported while valid packs still load."""
+    customSceneryDir = tmp_path / "Custom Scenery"
+    _make_pack(customSceneryDir, "My_Airport", earthNav=True)
+    iniPath = _write_ini(
+        customSceneryDir,
+        [
+            "SCENERY_PACK",
+            "SCNERY_PACK Custom Scenery/Typo_Airport/",
+            "# stray comment",
+            "SCENERY_PACK Custom Scenery/My_Airport/",
+            "SCENERY_PACK *GLOBAL_AIRPORTS*",
+        ],
+    )
+
+    sceneryFile = load_scenery_file(iniPath)
+    assert sceneryFile.isHeaderValid is True
+    assert len(sceneryFile.entries) == 2
+    assert len(sceneryFile.malformedLines) == 3
+    assert sceneryFile.malformedLines[0].lineNumber == 5
+    assert "missing a scenery pack path" in sceneryFile.malformedLines[0].reason.lower()
+
+    validationReport = check_scenery_file(sceneryFile)
+    malformedIssues = [issue for issue in validationReport.issues if issue.code == "malformed_line"]
+    assert len(malformedIssues) == 3
+
+
+def test_utf8_bom_invalid_utf8_and_null_bytes_detection(tmp_path: Path) -> None:
+    """Verify UTF-8 BOMs, invalid UTF-8 bytes, and binary NUL bytes are detected and reported."""
+    customSceneryDir = tmp_path / "Custom Scenery"
+    customSceneryDir.mkdir()
+
+    # UTF-8 BOM before a valid header should still validate the header and flag utf8_bom_detected.
+    bomIniPath = customSceneryDir / "bom_scenery_packs.ini"
+    bomIniPath.write_bytes(
+        b"\xef\xbb\xbfI\n1000 Version\nSCENERY\n\nSCENERY_PACK *GLOBAL_AIRPORTS*\n"
+    )
+    bomFile = load_scenery_file(bomIniPath)
+    assert bomFile.isHeaderValid is True
+    assert bomFile.hasUtf8Bom is True
+    bomReport = check_scenery_file(bomFile)
+    assert "utf8_bom_detected" in {issue.code for issue in bomReport.issues}
+    assert bomReport.errorCount == 0
+
+    # Saving strips the BOM cleanly.
+    save_scenery_file(bomFile, createBackup=False)
+    assert not bomIniPath.read_bytes().startswith(b"\xef\xbb\xbf")
+
+    # Binary / corrupted file with invalid UTF-8 and NUL bytes.
+    corruptIniPath = customSceneryDir / "corrupt.ini"
+    corruptIniPath.write_bytes(b"I\n1000 Version\nSCENERY\n\n\x00\xff\xfeSCENERY_PACK *GLOBAL_AIRPORTS*\n")
+    corruptFile = load_scenery_file(corruptIniPath)
+    assert corruptFile.hasNullBytes is True
+    assert corruptFile.hasEncodingErrors is True
+    corruptReport = check_scenery_file(corruptFile)
+    corruptCodes = {issue.code for issue in corruptReport.issues}
+    assert "binary_file_content" in corruptCodes
+    assert "invalid_utf8_encoding" in corruptCodes
+
+
+def test_invalid_paths_path_traversal_windows_separators_and_symlink_loop(tmp_path: Path) -> None:
+    """Verify empty/traversal paths report INVALID_PATH, Windows slashes resolve, and symlink loops don't crash."""
+    customSceneryDir = tmp_path / "Custom Scenery"
+    _make_pack(customSceneryDir, "WinAirport", earthNav=True)
+
+    # Create a circular symlink loop: loop_a -> loop_b -> loop_a.
+    loopAPath = customSceneryDir / "Loop_A"
+    loopBPath = customSceneryDir / "Loop_B"
+    os.symlink(loopBPath, loopAPath)
+    os.symlink(loopAPath, loopBPath)
+
+    iniPath = _write_ini(
+        customSceneryDir,
+        [
+            r"SCENERY_PACK Custom Scenery\WinAirport\\",
+            "SCENERY_PACK Custom Scenery/",
+            "SCENERY_PACK Custom Scenery/../Outside/",
+            "SCENERY_PACK Custom Scenery/Loop_A/",
+            "SCENERY_PACK *GLOBAL_AIRPORTS*",
+        ],
+    )
+
+    sceneryFile = load_scenery_file(iniPath)
+    winEntry, emptyPrefixEntry, traversalEntry, loopEntry, _globalEntry = sceneryFile.entries
+
+    assert winEntry.name == "WinAirport"
+    assert winEntry.isLocalCustomScenery is True
+    assert winEntry.diskStatus == DiskStatus.OK
+
+    assert emptyPrefixEntry.name == ""
+    assert emptyPrefixEntry.diskStatus == DiskStatus.INVALID_PATH
+
+    assert traversalEntry.diskStatus == DiskStatus.INVALID_PATH
+    assert loopEntry.diskStatus == DiskStatus.BROKEN_SYMLINK
+
+    validationReport = check_scenery_file(sceneryFile)
+    invalidPathIssues = [
+        issue for issue in validationReport.issues if issue.code == "invalid_entry_path"
+    ]
+    assert len(invalidPathIssues) == 2
+
+
+def test_directory_and_oversized_file_errors_and_cli_exit_codes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Verify directory paths, oversized files, and CLI --check/--backup return clean errors and exit codes."""
+    customSceneryDir = tmp_path / "Custom Scenery"
+    customSceneryDir.mkdir()
+
+    # Passing a directory directly to load_scenery_file raises IsADirectoryError.
+    with pytest.raises(IsADirectoryError):
+        load_scenery_file(customSceneryDir)
+
+    # Passing a directory to CLI --check returns exit code 2 without crashing.
+    dirExitCode = cliMain.main(["--check", str(customSceneryDir)])
+    assert dirExitCode == 2
+    assert "directory" in capsys.readouterr().err.lower()
+
+    # Oversized file guard rejects files larger than MAX_INI_FILE_BYTES.
+    hugeIniPath = customSceneryDir / "huge.ini"
+    hugeIniPath.write_bytes(b"A" * 200)
+    monkeypatch.setattr(scenery_core, "MAX_INI_FILE_BYTES", 100)
+    with pytest.raises(ValueError, match="too large"):
+        load_scenery_file(hugeIniPath)
+    hugeExitCode = cliMain.main(["--check", str(hugeIniPath)])
+    assert hugeExitCode == 2
+    assert "too large" in capsys.readouterr().err.lower()
+
+    # Valid file returns exit code 0 on --check and creates backup on --backup.
+    monkeypatch.setattr(scenery_core, "MAX_INI_FILE_BYTES", 10 * 1024 * 1024)
+    cleanIniPath = _write_ini(customSceneryDir, ["SCENERY_PACK *GLOBAL_AIRPORTS*"])
+    okExitCode = cliMain.main(["--backup", "--check", str(cleanIniPath)])
+    stdoutText = capsys.readouterr().out
+    assert okExitCode == 0
+    assert "Backup created:" in stdoutText
+    assert "All checks passed" in stdoutText

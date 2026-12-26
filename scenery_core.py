@@ -12,20 +12,51 @@ from enum import Enum
 from pathlib import Path
 from typing import Iterable
 
+# ---------------------------------------------------------------------------
+# Configuration constants and pattern options
+# ---------------------------------------------------------------------------
 
+# Default location of X-Plane 12's scenery configuration file on the local system.
 DEFAULT_INI_PATH = Path("/home/craigrat/X-Plane 12/Custom Scenery/scenery_packs.ini")
-GLOBAL_AIRPORTS_TOKEN = "*GLOBAL_AIRPORTS*"
-SCENERY_LINE_RE = re.compile(r"^(SCENERY_PACK(?:_DISABLED)?)\s+(.+)$")
 
-SIMHEAVEN_PRO_RE = re.compile(
+# Special X-Plane 12 virtual entry representing all built-in global airports.
+GLOBAL_AIRPORTS_TOKEN = "*GLOBAL_AIRPORTS*"
+
+# Maximum scenery_packs.ini file size (10 MiB) accepted by load_scenery_file
+# to guard against accidentally opening huge or binary files.
+MAX_INI_FILE_BYTES = 10 * 1024 * 1024
+
+# Exact folder name for the shared simHeaven X-WORLD-Pro library pack.
+SIMHEAVEN_LIBRARY_NAME = "simHeaven_X-WORLD-Pro_Library"
+
+# Valid X-Plane header line-1 byte-order markers ("I" = Intel/PC, "A" = Apple/Mac).
+VALID_HEADER_MARKERS = ("I", "A")
+
+# Matches a valid scenery directive followed by horizontal whitespace and a path.
+SCENERY_LINE_PATTERN = re.compile(r"^(SCENERY_PACK(?:_DISABLED)?)[ \t]+(.+)$")
+
+# Matches a bare scenery directive that is missing its target path (malformed line).
+BARE_DIRECTIVE_PATTERN = re.compile(r"^SCENERY_PACK(?:_DISABLED)?$")
+
+# Matches the local "Custom Scenery/" or "Custom Scenery\" prefix (case-insensitive).
+CUSTOM_SCENERY_PREFIX_PATTERN = re.compile(r"^Custom Scenery[/\\](.*)$", re.IGNORECASE)
+
+# Matches modern simHeaven X-WORLD-Pro layer folders, capturing:
+#   group 1 = continent/region, group 2 = numeric layer (e.g. 01..13), group 3 = layer type.
+SIMHEAVEN_PRO_PATTERN = re.compile(
     r"^simHeaven_X-WORLD-Pro_(.+?)-(\d+)-([^/\\]+)$", re.IGNORECASE
 )
-SIMHEAVEN_LEGACY_RE = re.compile(
+
+# Matches legacy simHeaven X-WORLD / X-Europe / X-America / etc. layer folders.
+SIMHEAVEN_LEGACY_PATTERN = re.compile(
     r"^simHeaven_X-(?:WORLD|Europe|America|Asia|Africa|Australia-Oceania|Antarctica)[_-](.+?)-(\d+)-([^/\\]+)$",
     re.IGNORECASE,
 )
-DIVIDER_RE = re.compile(r"^-{3,}.*-{3,}$|^_{3,}|^={3,}")
 
+# Matches visual divider placeholder folders (e.g. "---- Airports ----", "____", "====").
+DIVIDER_PATTERN = re.compile(r"^-{3,}.*-{3,}$|^_{3,}|^={3,}")
+
+# Substring tokens identifying well-known X-Plane third-party object libraries.
 KNOWN_LIBRARY_TOKENS = (
     "opensceneryx",
     "misterx_library",
@@ -53,481 +84,872 @@ KNOWN_LIBRARY_TOKENS = (
     "x-world_vegetation_library",
 )
 
+# Folder prefixes belonging to AutoOrtho base ortho/mesh packs.
 AUTOORTHO_PREFIXES = ("z_autoortho", "z_ao_")
+
+# Folder prefixes belonging to AutoOrtho overlay packs.
 AUTOORTHO_OVERLAY_PREFIXES = ("yautoortho_overlays", "y_autoortho_overlays")
+
+# Folder name / prefix identifying XPMapEnhancement overlays and base packs.
 XPME_OVERLAY_NAME = "xpme_overlays"
 XPME_PREFIX = "xpme_"
 
+# Mutually exclusive simHeaven Europe bridge mesh variants (O4XP vs default XP12 mesh).
 EUROPE_BRIDGE_O4XP = "simHeaven_X-WORLD-Pro_Europe-01-bridges_O4XP-Mesh"
 EUROPE_BRIDGE_XP12 = "simHeaven_X-WORLD-Pro_Europe-01-bridges_XP12-Mesh"
 
 
+# ---------------------------------------------------------------------------
+# Classification, disk status, and validation enums
+# ---------------------------------------------------------------------------
+
+
 class Category(Enum):
-    DIVIDER = ("Divider", 0)
-    CUSTOM_AIRPORT = ("Custom Airport", 10)
-    XP_AIRPORT = ("X-Plane Airport", 20)
-    XP_LANDMARK = ("X-Plane Landmark", 30)
-    GLOBAL_AIRPORTS = ("Global Airports", 40)
-    SIMHEAVEN_DISABLE = ("simHeaven Disable", 50)
-    SIMHEAVEN = ("simHeaven", 55)
-    NON_SCENERY = ("Non-Scenery / Docs", 58)
-    REGIONAL_SCENERY = ("Regional Scenery", 60)
-    LIBRARY = ("Library", 65)
-    OVERLAY = ("Overlay", 70)
-    ORTHO_MESH = ("Ortho / Mesh", 80)
+    """Scenery pack classification with display label and X-Plane load-order tier.
+
+    Lower tier numbers are loaded higher in scenery_packs.ini (higher priority).
+    """
+
+    DIVIDER = ("Divider", 0)  # Visual separator entry (no scenery content)
+    CUSTOM_AIRPORT = ("Custom Airport", 10)  # Third-party / custom airports (highest scenery priority)
+    XP_AIRPORT = ("X-Plane Airport", 20)  # Laminar "X-Plane Airports - *" packs
+    XP_LANDMARK = ("X-Plane Landmark", 30)  # Laminar "X-Plane Landmarks - *" packs
+    GLOBAL_AIRPORTS = ("Global Airports", 40)  # Built-in "*GLOBAL_AIRPORTS*" virtual entry
+    SIMHEAVEN_DISABLE = ("simHeaven Disable", 50)  # simHeaven 00-disable exclusion layer (above simHeaven)
+    SIMHEAVEN = ("simHeaven", 55)  # simHeaven X-WORLD / regional layers (01..13)
+    NON_SCENERY = ("Non-Scenery / Docs", 58)  # Documentation, add-on zip/info folders, or empty folders
+    REGIONAL_SCENERY = ("Regional Scenery", 60)  # Non-airport regional scenery add-ons (e.g. Antarctica4XPlane)
+    LIBRARY = ("Library", 65)  # Asset/object libraries (library.txt only)
+    OVERLAY = ("Overlay", 70)  # Road/forest/building overlays (XPME, AutoOrtho, Ortho4XP)
+    ORTHO_MESH = ("Ortho / Mesh", 80)  # Base photoreal ortho tiles and terrain meshes (lowest priority)
 
     def __init__(self, label: str, tier: int) -> None:
+        """Store human-readable label and numeric sort tier on each Category option."""
         self.label = label
         self.tier = tier
 
 
 class DiskStatus(Enum):
-    VIRTUAL = "Virtual"
-    OK = "OK"
-    EMPTY = "Empty"
-    BROKEN_SYMLINK = "Broken symlink"
-    BROKEN_SYMLINK_OFFLINE = "Offline (unmounted)"
-    MISSING = "Missing"
+    """Filesystem health state detected for a scenery entry on disk."""
+
+    VIRTUAL = "Virtual"  # Virtual X-Plane token (*GLOBAL_AIRPORTS*) with no folder on disk
+    OK = "OK"  # Folder exists and contains Earth nav data/ or library.txt
+    EMPTY = "Empty"  # Folder exists but contains neither Earth nav data/ nor library.txt
+    BROKEN_SYMLINK = "Broken symlink"  # Symlink target does not exist or forms a symlink loop
+    BROKEN_SYMLINK_OFFLINE = "Offline (unmounted)"  # XPME/AutoOrtho symlink unmounted while tool is off
+    MISSING = "Missing"  # Path does not exist on disk or points to a regular file instead of a folder
+    UNREADABLE = "Unreadable"  # Permission or OS error prevented inspecting the path
+    INVALID_PATH = "Invalid path"  # Malformed path (empty pack name, NUL byte, or '..' traversal)
 
 
 class Severity(Enum):
-    ERROR = "error"
-    WARNING = "warning"
-    INFO = "info"
+    """Validation issue severity levels ordered from most to least critical."""
+
+    ERROR = "error"  # Breaks scenery loading, hides airports/overlays, or indicates a corrupt entry
+    WARNING = "warning"  # Likely misconfiguration, duplicate, malformed line, or suboptimal order
+    INFO = "info"  # Informational notice (e.g. offline FUSE symlink, unlisted folders, BOM)
+
+
+# ---------------------------------------------------------------------------
+# Core data models
+# ---------------------------------------------------------------------------
+
+
+@dataclass
+class MalformedLine:
+    """Represents a non-empty unrecognized or malformed line found in scenery_packs.ini."""
+
+    lineNumber: int  # 1-based line number in the original INI file
+    rawLine: str  # Original line content as read from disk
+    reason: str  # Human-readable explanation of why the line is invalid
 
 
 @dataclass
 class SceneryEntry:
-    raw_path: str
-    enabled: bool = True
-    category: Category = Category.CUSTOM_AIRPORT
-    disk_status: DiskStatus = DiskStatus.OK
-    is_symlink: bool = False
-    symlink_target: str | None = None
-    has_earth_nav: bool = False
-    has_library_txt: bool = False
-    continent: str | None = None
-    layer_num: int | None = None
-    layer_name: str | None = None
+    """Represents a single SCENERY_PACK or SCENERY_PACK_DISABLED entry and its disk metadata."""
+
+    rawPath: str  # Path token exactly as written in scenery_packs.ini
+    enabled: bool = True  # True for SCENERY_PACK, False for SCENERY_PACK_DISABLED
+    category: Category = Category.CUSTOM_AIRPORT  # Assigned load-order category
+    diskStatus: DiskStatus = DiskStatus.OK  # Filesystem inspection result
+    isSymlink: bool = False  # True if the entry path is a symbolic link
+    symlinkTarget: str | None = None  # Raw target path if isSymlink is True
+    hasEarthNavData: bool = False  # True if an 'Earth nav data' directory exists inside the pack
+    hasLibraryTxt: bool = False  # True if a 'library.txt' file exists inside the pack
+    continent: str | None = None  # Parsed simHeaven continent/region name, if applicable
+    layerNumber: int | None = None  # Parsed simHeaven numeric layer (e.g. 1..13), if applicable
+    layerName: str | None = None  # Parsed simHeaven layer descriptor (e.g. 'scenery'), if applicable
+    sourceLineNumber: int | None = None  # 1-based source line number when loaded from disk
 
     @property
     def name(self) -> str:
-        """Display name (folder basename for Custom Scenery paths, token otherwise)."""
-        if self.raw_path == GLOBAL_AIRPORTS_TOKEN:
+        """Return display name (folder name for Custom Scenery paths, token otherwise).
+
+        Returns an empty string when rawPath is blank or refers only to a bare
+        prefix like 'Custom Scenery/' or '/'.
+        """
+        if self.rawPath == GLOBAL_AIRPORTS_TOKEN:
             return GLOBAL_AIRPORTS_TOKEN
-        cleaned = self.raw_path.rstrip("/\\")
-        if cleaned.startswith("Custom Scenery/"):
-            return cleaned[len("Custom Scenery/"):]
-        if "/" in cleaned or "\\" in cleaned:
-            return re.split(r"[/\\]", cleaned)[-1]
-        return cleaned
+
+        cleanedPath = self.rawPath.strip().rstrip("/\\")
+        if not cleanedPath:
+            return ""
+
+        prefixMatch = CUSTOM_SCENERY_PREFIX_PATTERN.match(self.rawPath.strip())
+        if prefixMatch:
+            relativeRemainder = prefixMatch.group(1).strip("/\\")
+            return relativeRemainder
+
+        # Guard against bare "Custom Scenery" with no subfolder segment.
+        if cleanedPath.lower() == "custom scenery":
+            return ""
+
+        if "/" in cleanedPath or "\\" in cleanedPath:
+            pathSegments = [segment for segment in re.split(r"[/\\]", cleanedPath) if segment]
+            return pathSegments[-1] if pathSegments else ""
+        return cleanedPath
 
     @property
-    def is_local_custom_scenery(self) -> bool:
-        return self.raw_path.rstrip("/\\").startswith("Custom Scenery/")
+    def isLocalCustomScenery(self) -> bool:
+        """Return True if this entry references a subfolder inside Custom Scenery."""
+        prefixMatch = CUSTOM_SCENERY_PREFIX_PATTERN.match(self.rawPath.strip())
+        if not prefixMatch:
+            return False
+        return bool(prefixMatch.group(1).strip("/\\"))
 
     @property
-    def is_xpme_or_autoortho(self) -> bool:
-        low = self.name.lower()
+    def isXpmeOrAutoortho(self) -> bool:
+        """Return True if this entry matches XPMapEnhancement or AutoOrtho naming."""
+        lowerName = self.name.lower()
         return (
-            low.startswith(XPME_PREFIX)
-            or low.startswith(AUTOORTHO_PREFIXES)
-            or low.startswith(AUTOORTHO_OVERLAY_PREFIXES)
+            lowerName.startswith(XPME_PREFIX)
+            or lowerName.startswith(AUTOORTHO_PREFIXES)
+            or lowerName.startswith(AUTOORTHO_OVERLAY_PREFIXES)
         )
 
     def to_ini_line(self) -> str:
+        """Serialize this entry back into a valid scenery_packs.ini line."""
         directive = "SCENERY_PACK" if self.enabled else "SCENERY_PACK_DISABLED"
-        path = self.raw_path
-        if path != GLOBAL_AIRPORTS_TOKEN and not path.endswith(("/", "\\")):
-            path = path + "/"
-        return f"{directive} {path}"
+        formattedPath = self.rawPath.strip()
+        if (
+            formattedPath
+            and formattedPath != GLOBAL_AIRPORTS_TOKEN
+            and not formattedPath.endswith(("/", "\\"))
+        ):
+            formattedPath = f"{formattedPath}/"
+        return f"{directive} {formattedPath}".rstrip()
 
 
 @dataclass
 class SceneryFile:
-    path: Path
-    header_lines: list[str] = field(default_factory=lambda: ["I", "1000 Version", "SCENERY"])
-    entries: list[SceneryEntry] = field(default_factory=list)
-    newline: str = "\n"
-    trailing_lines: list[str] = field(default_factory=list)
-    header_valid: bool = True
+    """In-memory representation of a parsed scenery_packs.ini file."""
+
+    path: Path  # Full path to the scenery_packs.ini file
+    headerLines: list[str] = field(default_factory=lambda: ["I", "1000 Version", "SCENERY"])
+    entries: list[SceneryEntry] = field(default_factory=list)  # Ordered list of scenery entries
+    newline: str = "\n"  # Line-ending style detected on load ('\n' or '\r\n')
+    isHeaderValid: bool = True  # True if header matches X-Plane's 'I/A', '1000 Version', 'SCENERY'
+    malformedLines: list[MalformedLine] = field(default_factory=list)  # Unrecognized lines found on load
+    hasEncodingErrors: bool = False  # True if invalid UTF-8 bytes were replaced during decoding
+    hasNullBytes: bool = False  # True if NUL bytes were present (indicates binary/corrupted file)
+    hasUtf8Bom: bool = False  # True if file started with a UTF-8 byte order mark
 
     @property
-    def custom_scenery_dir(self) -> Path:
+    def customSceneryDir(self) -> Path:
+        """Return the Custom Scenery directory containing this scenery_packs.ini file."""
         return self.path.parent
 
 
 @dataclass
 class Issue:
-    severity: Severity
-    code: str
-    message: str
-    entry_name: str | None = None
-    line_index: int | None = None  # 0-based index into entries list when applicable
+    """A single validation finding produced by check_scenery_file."""
+
+    severity: Severity  # Error, warning, or info level
+    code: str  # Stable machine-readable identifier for the check rule
+    message: str  # Human-readable explanation and remediation hint
+    entryName: str | None = None  # Pack name associated with the issue, if any
+    entryIndex: int | None = None  # 0-based index into SceneryFile.entries, if tied to a row
+    sourceLineNumber: int | None = None  # 1-based line number in the INI file, if applicable
 
 
 @dataclass
 class CheckReport:
-    issues: list[Issue] = field(default_factory=list)
-    unlisted_folders: list[str] = field(default_factory=list)
-    entry_issues: dict[int, list[Issue]] = field(default_factory=dict)
+    """Aggregated validation results and unlisted folder scan for a SceneryFile."""
+
+    issues: list[Issue] = field(default_factory=list)  # All issues in check order
+    unlistedFolders: list[str] = field(default_factory=list)  # Folders on disk missing from the INI
+    issuesByEntryIndex: dict[int, list[Issue]] = field(default_factory=dict)  # Issues grouped by row index
 
     @property
-    def error_count(self) -> int:
-        return sum(1 for i in self.issues if i.severity == Severity.ERROR)
+    def errorCount(self) -> int:
+        """Return total number of ERROR-level issues."""
+        return sum(1 for issue in self.issues if issue.severity == Severity.ERROR)
 
     @property
-    def warning_count(self) -> int:
-        return sum(1 for i in self.issues if i.severity == Severity.WARNING)
+    def warningCount(self) -> int:
+        """Return total number of WARNING-level issues."""
+        return sum(1 for issue in self.issues if issue.severity == Severity.WARNING)
 
     @property
-    def info_count(self) -> int:
-        return sum(1 for i in self.issues if i.severity == Severity.INFO)
+    def infoCount(self) -> int:
+        """Return total number of INFO-level issues."""
+        return sum(1 for issue in self.issues if issue.severity == Severity.INFO)
 
 
-def _extract_name(raw_path: str) -> str:
-    if raw_path == GLOBAL_AIRPORTS_TOKEN:
-        return GLOBAL_AIRPORTS_TOKEN
-    cleaned = raw_path.rstrip("/\\")
-    if cleaned.startswith("Custom Scenery/"):
-        return cleaned[len("Custom Scenery/"):]
-    return re.split(r"[/\\]", cleaned)[-1]
+# ---------------------------------------------------------------------------
+# Parsing, classification, and disk inspection helpers
+# ---------------------------------------------------------------------------
 
 
-def _parse_simheaven_layer(name: str) -> tuple[str | None, int | None, str | None]:
-    m = SIMHEAVEN_PRO_RE.match(name) or SIMHEAVEN_LEGACY_RE.match(name)
-    if not m:
+def _parse_simheaven_layer(packName: str) -> tuple[str | None, int | None, str | None]:
+    """Extract (continent, layerNumber, layerName) from a simHeaven pack name.
+
+    Returns (None, None, None) when the pack name does not follow a known
+    simHeaven numbered layer convention.
+    """
+    layerMatch = SIMHEAVEN_PRO_PATTERN.match(packName) or SIMHEAVEN_LEGACY_PATTERN.match(packName)
+    if not layerMatch:
         return None, None, None
-    continent, layer_str, layer_name = m.group(1), m.group(2), m.group(3)
-    return continent, int(layer_str), layer_name
+    continentName = layerMatch.group(1)
+    layerNumberText = layerMatch.group(2)
+    layerDescriptor = layerMatch.group(3)
+    return continentName, int(layerNumberText), layerDescriptor
 
 
-def classify_by_name(name: str) -> Category | None:
-    """Classify a scenery pack based on naming conventions alone."""
-    if name == GLOBAL_AIRPORTS_TOKEN:
+def _is_unsafe_or_empty_path(rawPath: str, packName: str) -> bool:
+    """Return True if rawPath is empty, contains NUL bytes, or uses '..' traversal."""
+    strippedPath = rawPath.strip()
+    if not strippedPath or not packName:
+        return True
+    if "\x00" in strippedPath:
+        return True
+    pathSegments = [segment for segment in re.split(r"[/\\]", strippedPath) if segment]
+    if any(segment == ".." for segment in pathSegments):
+        return True
+    return False
+
+
+def classify_by_name(packName: str) -> Category | None:
+    """Classify a scenery pack based solely on X-Plane naming conventions.
+
+    Parameters:
+        packName: Display/folder name of the scenery pack.
+
+    Returns:
+        A matching Category option, or None when disk inspection is needed to decide.
+    """
+    if packName == GLOBAL_AIRPORTS_TOKEN:
         return Category.GLOBAL_AIRPORTS
-    if DIVIDER_RE.match(name.strip()):
+    if DIVIDER_PATTERN.match(packName.strip()):
         return Category.DIVIDER
 
-    low = name.lower()
+    lowerName = packName.lower()
 
-    if low.startswith("x-plane airports -") or low.startswith("x-plane airports "):
+    # Laminar Research default airport & landmark packs.
+    if lowerName.startswith("x-plane airports -") or lowerName.startswith("x-plane airports "):
         return Category.XP_AIRPORT
-    if low.startswith("x-plane landmarks -") or low.startswith("x-plane landmarks "):
+    if lowerName.startswith("x-plane landmarks -") or lowerName.startswith("x-plane landmarks "):
         return Category.XP_LANDMARK
 
-    # Overlays (must run before ortho/XPME base checks)
+    # Overlays (evaluated before base ortho/XPME checks because XPME_Overlays starts with xpme_).
     if (
-        low == XPME_OVERLAY_NAME
-        or low.startswith(XPME_OVERLAY_NAME + "_")
-        or low.startswith(AUTOORTHO_OVERLAY_PREFIXES)
-        or low.startswith("yortho4xp_overlays")
-        or low.startswith("y_ortho4xp_overlays")
-        or low.endswith("_overlays")
-        or low.endswith("_overlay")
+        lowerName == XPME_OVERLAY_NAME
+        or lowerName.startswith(XPME_OVERLAY_NAME + "_")
+        or lowerName.startswith(AUTOORTHO_OVERLAY_PREFIXES)
+        or lowerName.startswith("yortho4xp_overlays")
+        or lowerName.startswith("y_ortho4xp_overlays")
+        or lowerName.endswith("_overlays")
+        or lowerName.endswith("_overlay")
     ):
         return Category.OVERLAY
 
-    # XPMapEnhancement / AutoOrtho / Ortho4XP / Mesh base packs
+    # Base photoreal ortho and terrain mesh packs (XPME, AutoOrtho, Ortho4XP, HD/UHD Mesh).
     if (
-        low.startswith(XPME_PREFIX)
-        or low.startswith(AUTOORTHO_PREFIXES)
-        or low.startswith("zortho4xp")
-        or low.startswith("zortho")
-        or low.startswith("z_ortho")
-        or low.startswith("zzz_")
-        or low.startswith("hd_mesh")
-        or low.startswith("uhd_mesh")
-        or "ortho4xp" in low
+        lowerName.startswith(XPME_PREFIX)
+        or lowerName.startswith(AUTOORTHO_PREFIXES)
+        or lowerName.startswith("zortho4xp")
+        or lowerName.startswith("zortho")
+        or lowerName.startswith("z_ortho")
+        or lowerName.startswith("zzz_")
+        or lowerName.startswith("hd_mesh")
+        or lowerName.startswith("uhd_mesh")
+        or "ortho4xp" in lowerName
     ):
         return Category.ORTHO_MESH
 
-    # simHeaven packs
-    if low.startswith("simheaven_"):
-        if "00-disable" in low:
+    # simHeaven X-WORLD / X-Europe / regional packs and companion folders.
+    if lowerName.startswith("simheaven_"):
+        if "00-disable" in lowerName:
             return Category.SIMHEAVEN_DISABLE
-        if "library" in low:
+        if "library" in lowerName:
             return Category.LIBRARY
-        if "add-ons" in low or "addons" in low:
+        if "add-ons" in lowerName or "addons" in lowerName:
             return Category.NON_SCENERY
         return Category.SIMHEAVEN
 
-    # Known libraries
-    if any(tok in low for tok in KNOWN_LIBRARY_TOKENS) or low.endswith("_library") or low.endswith(" library"):
+    # Known third-party scenery object libraries.
+    if (
+        any(libraryToken in lowerName for libraryToken in KNOWN_LIBRARY_TOKENS)
+        or lowerName.endswith("_library")
+        or lowerName.endswith(" library")
+    ):
         return Category.LIBRARY
 
-    # Regional / mesh add-ons
-    if low.startswith("antarctica4xplane"):
+    # Regional non-airport packs and explicit mesh add-ons.
+    if lowerName.startswith("antarctica4xplane"):
         return Category.REGIONAL_SCENERY
-    if low.endswith("_mesh") or "_mesh_" in low:
+    if lowerName.endswith("_mesh") or "_mesh_" in lowerName:
         return Category.ORTHO_MESH
 
-    # Default airport prefixes
-    if low.startswith("aerosoft") or low.startswith("orbx_a_"):
+    # Common third-party payware/freeware airport prefixes.
+    if lowerName.startswith("aerosoft") or lowerName.startswith("orbx_a_"):
         return Category.CUSTOM_AIRPORT
 
     return None
 
 
-def inspect_entry_disk(entry: SceneryEntry, custom_scenery_dir: Path) -> None:
-    """Populate disk_status, symlink info, and content flags for an entry."""
-    if entry.raw_path == GLOBAL_AIRPORTS_TOKEN:
-        entry.disk_status = DiskStatus.VIRTUAL
+def inspect_entry_disk(entry: SceneryEntry, customSceneryDir: Path) -> None:
+    """Inspect disk state for a SceneryEntry and populate status, symlink, and content flags.
+
+    Handles virtual tokens, Windows-style separators, symlinks (including offline
+    XPME/AutoOrtho FUSE mounts and circular symlinks), malformed paths, and OS
+    permission errors without raising.
+    """
+    # Reset inspection fields so re-inspection is always deterministic.
+    entry.isSymlink = False
+    entry.symlinkTarget = None
+    entry.hasEarthNavData = False
+    entry.hasLibraryTxt = False
+
+    if entry.rawPath == GLOBAL_AIRPORTS_TOKEN:
+        entry.diskStatus = DiskStatus.VIRTUAL
         return
 
-    name = entry.name
-    if entry.raw_path.rstrip("/\\").startswith("Custom Scenery/"):
-        target_path = custom_scenery_dir / name
+    packName = entry.name
+    if _is_unsafe_or_empty_path(entry.rawPath, packName):
+        entry.diskStatus = DiskStatus.INVALID_PATH
+        return
+
+    # Resolve Custom Scenery relative entries against the parent folder of scenery_packs.ini.
+    prefixMatch = CUSTOM_SCENERY_PREFIX_PATTERN.match(entry.rawPath.strip())
+    if prefixMatch:
+        relativeSubPath = prefixMatch.group(1).strip("/\\").replace("\\", "/")
+        targetPath = customSceneryDir / relativeSubPath
     else:
-        target_path = Path(entry.raw_path)
+        targetPath = Path(entry.rawPath.strip())
 
-    entry.is_symlink = target_path.is_symlink()
-    if entry.is_symlink:
-        try:
-            entry.symlink_target = os.readlink(target_path)
-        except OSError:
-            entry.symlink_target = None
+    try:
+        entry.isSymlink = targetPath.is_symlink()
+        if entry.isSymlink:
+            try:
+                entry.symlinkTarget = os.readlink(targetPath)
+            except OSError:
+                entry.symlinkTarget = None
 
-    if entry.is_symlink and not target_path.exists():
-        if entry.is_xpme_or_autoortho:
-            entry.disk_status = DiskStatus.BROKEN_SYMLINK_OFFLINE
-        else:
-            entry.disk_status = DiskStatus.BROKEN_SYMLINK
+        pathExists = targetPath.exists()
+        if entry.isSymlink and not pathExists:
+            if entry.isXpmeOrAutoortho:
+                entry.diskStatus = DiskStatus.BROKEN_SYMLINK_OFFLINE
+            else:
+                entry.diskStatus = DiskStatus.BROKEN_SYMLINK
+            return
+
+        if not pathExists or not targetPath.is_dir():
+            entry.diskStatus = DiskStatus.MISSING
+            return
+
+        entry.hasEarthNavData = (targetPath / "Earth nav data").is_dir()
+        entry.hasLibraryTxt = (targetPath / "library.txt").is_file()
+    except OSError:
+        entry.diskStatus = DiskStatus.UNREADABLE
         return
 
-    if not target_path.exists():
-        entry.disk_status = DiskStatus.MISSING
-        return
-
-    if not target_path.is_dir():
-        entry.disk_status = DiskStatus.MISSING
-        return
-
-    entry.has_earth_nav = (target_path / "Earth nav data").is_dir()
-    entry.has_library_txt = (target_path / "library.txt").is_file()
-
-    if entry.has_earth_nav or entry.has_library_txt:
-        entry.disk_status = DiskStatus.OK
+    if entry.hasEarthNavData or entry.hasLibraryTxt:
+        entry.diskStatus = DiskStatus.OK
     else:
-        entry.disk_status = DiskStatus.EMPTY
+        entry.diskStatus = DiskStatus.EMPTY
 
 
-def classify_entry(entry: SceneryEntry, custom_scenery_dir: Path) -> None:
-    """Inspect disk and assign category and simHeaven layer metadata."""
-    inspect_entry_disk(entry, custom_scenery_dir)
-    name = entry.name
-    cat = classify_by_name(name)
+def classify_entry(entry: SceneryEntry, customSceneryDir: Path) -> None:
+    """Inspect disk contents and assign category and simHeaven metadata to a SceneryEntry."""
+    inspect_entry_disk(entry, customSceneryDir)
+    packName = entry.name
+    detectedCategory = classify_by_name(packName)
 
-    if cat is None:
-        if entry.disk_status == DiskStatus.OK and entry.has_library_txt and not entry.has_earth_nav:
-            cat = Category.LIBRARY
-        elif entry.disk_status == DiskStatus.EMPTY:
-            cat = Category.NON_SCENERY
+    # Fall back to disk contents when naming conventions do not match a specific category.
+    if detectedCategory is None:
+        if entry.diskStatus == DiskStatus.OK and entry.hasLibraryTxt and not entry.hasEarthNavData:
+            detectedCategory = Category.LIBRARY
+        elif entry.diskStatus == DiskStatus.EMPTY:
+            detectedCategory = Category.NON_SCENERY
         else:
-            cat = Category.CUSTOM_AIRPORT
+            detectedCategory = Category.CUSTOM_AIRPORT
 
-    entry.category = cat
-    if cat == Category.SIMHEAVEN:
-        entry.continent, entry.layer_num, entry.layer_name = _parse_simheaven_layer(name)
+    entry.category = detectedCategory
+    if detectedCategory == Category.SIMHEAVEN:
+        entry.continent, entry.layerNumber, entry.layerName = _parse_simheaven_layer(packName)
     else:
         entry.continent = None
-        entry.layer_num = None
-        entry.layer_name = None
+        entry.layerNumber = None
+        entry.layerName = None
 
 
-def load_scenery_file(ini_path: Path | str = DEFAULT_INI_PATH) -> SceneryFile:
-    """Parse scenery_packs.ini and inspect referenced Custom Scenery folders."""
-    path = Path(ini_path)
-    raw_bytes = path.read_bytes()
-    newline = "\r\n" if b"\r\n" in raw_bytes else "\n"
-    text = raw_bytes.decode("utf-8", errors="replace")
-    lines = text.splitlines()
+# ---------------------------------------------------------------------------
+# File I/O: loading, backing up, and atomic saving
+# ---------------------------------------------------------------------------
 
-    header_lines: list[str] = []
-    entries: list[SceneryEntry] = []
-    header_valid = True
 
-    idx = 0
-    while idx < len(lines) and not lines[idx].strip().startswith("SCENERY_PACK"):
-        header_lines.append(lines[idx])
-        idx += 1
-
-    non_empty_header = [h.strip() for h in header_lines if h.strip()]
-    if (
-        len(non_empty_header) < 3
-        or non_empty_header[0] != "I"
-        or "1000 Version" not in non_empty_header[1]
-        or non_empty_header[2] != "SCENERY"
-    ):
-        header_valid = False
-
-    custom_scenery_dir = path.parent
-    for line in lines[idx:]:
-        stripped = line.strip()
-        if not stripped:
-            continue
-        m = SCENERY_LINE_RE.match(stripped)
-        if not m:
-            continue
-        directive, raw_path = m.group(1), m.group(2).strip()
-        entry = SceneryEntry(raw_path=raw_path, enabled=(directive == "SCENERY_PACK"))
-        classify_entry(entry, custom_scenery_dir)
-        entries.append(entry)
-
-    return SceneryFile(
-        path=path,
-        header_lines=header_lines if header_lines else ["I", "1000 Version", "SCENERY", ""],
-        entries=entries,
-        newline=newline,
-        header_valid=header_valid,
+def _is_valid_header(headerLines: list[str]) -> bool:
+    """Validate that headerLines matches X-Plane's standard three-line scenery header."""
+    nonEmptyHeader = [line.strip() for line in headerLines if line.strip()]
+    return (
+        len(nonEmptyHeader) == 3
+        and nonEmptyHeader[0] in VALID_HEADER_MARKERS
+        and "1000 Version" in nonEmptyHeader[1]
+        and nonEmptyHeader[2] == "SCENERY"
     )
 
 
-def backup_scenery_file(ini_path: Path | str, now: datetime | None = None) -> Path:
-    """Create a dated backup next to the ini file without overwriting an earlier backup."""
-    path = Path(ini_path)
-    ts = now or datetime.now()
-    stem = path.stem  # scenery_packs
-    suffix = path.suffix or ".ini"
-    date_tag = ts.strftime("%Y%m%d")
-    backup_path = path.with_name(f"{stem}_bak{date_tag}{suffix}")
-    if backup_path.exists():
-        full_tag = ts.strftime("%Y%m%d_%H%M%S")
-        backup_path = path.with_name(f"{stem}_bak{full_tag}{suffix}")
-        counter = 1
-        while backup_path.exists():
-            backup_path = path.with_name(f"{stem}_bak{full_tag}_{counter}{suffix}")
-            counter += 1
-    shutil.copy2(path, backup_path)
-    return backup_path
+def load_scenery_file(iniPath: Path | str = DEFAULT_INI_PATH) -> SceneryFile:
+    """Parse scenery_packs.ini and inspect referenced Custom Scenery folders.
+
+    Robustly handles malformed headers, stray or typoed body lines, UTF-8 BOMs,
+    invalid UTF-8 bytes, NUL bytes, Windows CRLF endings, and empty files without
+    silently discarding diagnostics.
+
+    Parameters:
+        iniPath: Path to scenery_packs.ini.
+
+    Returns:
+        A populated SceneryFile instance with entries and any detected file anomalies.
+
+    Raises:
+        FileNotFoundError: If iniPath does not exist.
+        IsADirectoryError: If iniPath points to a directory instead of a file.
+        ValueError: If the file exceeds MAX_INI_FILE_BYTES.
+        OSError: If the file cannot be read.
+    """
+    resolvedPath = Path(iniPath)
+    if not resolvedPath.exists():
+        raise FileNotFoundError(f"Scenery file not found: {resolvedPath}")
+    if resolvedPath.is_dir():
+        raise IsADirectoryError(f"Expected a file, but got a directory: {resolvedPath}")
+
+    fileSizeBytes = resolvedPath.stat().st_size
+    if fileSizeBytes > MAX_INI_FILE_BYTES:
+        raise ValueError(
+            f"File '{resolvedPath}' is too large ({fileSizeBytes:,} bytes; "
+            f"limit is {MAX_INI_FILE_BYTES:,} bytes) to be a valid scenery_packs.ini."
+        )
+
+    rawBytes = resolvedPath.read_bytes()
+    hasNullBytes = b"\x00" in rawBytes
+    hasUtf8Bom = rawBytes.startswith(b"\xef\xbb\xbf")
+    newline = "\r\n" if b"\r\n" in rawBytes else "\n"
+
+    bytesToDecode = rawBytes[3:] if hasUtf8Bom else rawBytes
+    hasEncodingErrors = False
+    try:
+        decodedText = bytesToDecode.decode("utf-8")
+    except UnicodeDecodeError:
+        decodedText = bytesToDecode.decode("utf-8", errors="replace")
+        hasEncodingErrors = True
+
+    allLines = decodedText.splitlines()
+
+    # Locate the boundary between header lines and body lines.
+    # Header ends either right after the 'SCENERY' marker line (plus trailing blank lines)
+    # or immediately before the first SCENERY_PACK* line if the 'SCENERY' marker is absent.
+    headerLines: list[str] = []
+    malformedLines: list[MalformedLine] = []
+    bodyStartIndex = 0
+
+    sceneryMarkerIndex: int | None = None
+    firstPackIndex: int | None = None
+    for lineIndex, lineText in enumerate(allLines):
+        strippedLine = lineText.strip()
+        if strippedLine.startswith("SCENERY_PACK"):
+            firstPackIndex = lineIndex
+            break
+        if strippedLine == "SCENERY" and sceneryMarkerIndex is None:
+            sceneryMarkerIndex = lineIndex
+
+    if sceneryMarkerIndex is not None:
+        bodyStartIndex = sceneryMarkerIndex + 1
+        # Keep any blank spacer lines right after SCENERY as part of the header.
+        while bodyStartIndex < len(allLines) and not allLines[bodyStartIndex].strip():
+            bodyStartIndex += 1
+        headerLines = allLines[:bodyStartIndex]
+    elif firstPackIndex is not None:
+        headerLines = allLines[:firstPackIndex]
+        bodyStartIndex = firstPackIndex
+    else:
+        # Neither 'SCENERY' nor any 'SCENERY_PACK' line was found in the entire file.
+        # Preserve only leading header-like lines; flag remaining non-empty lines as malformed.
+        bodyStartIndex = 0
+        headerLines = []
+
+    isHeaderValid = _is_valid_header(headerLines)
+
+    entries: list[SceneryEntry] = []
+    customSceneryDir = resolvedPath.parent
+    for offset, lineText in enumerate(allLines[bodyStartIndex:]):
+        sourceLineNumber = bodyStartIndex + offset + 1
+        strippedLine = lineText.strip()
+        if not strippedLine:
+            continue
+
+        if BARE_DIRECTIVE_PATTERN.match(strippedLine):
+            malformedLines.append(
+                MalformedLine(
+                    lineNumber=sourceLineNumber,
+                    rawLine=lineText,
+                    reason="Directive is missing a scenery pack path.",
+                )
+            )
+            continue
+
+        lineMatch = SCENERY_LINE_PATTERN.match(strippedLine)
+        if not lineMatch:
+            malformedLines.append(
+                MalformedLine(
+                    lineNumber=sourceLineNumber,
+                    rawLine=lineText,
+                    reason="Unrecognized line (expected SCENERY_PACK or SCENERY_PACK_DISABLED).",
+                )
+            )
+            continue
+
+        directive, rawPath = lineMatch.group(1), lineMatch.group(2).strip()
+        entry = SceneryEntry(
+            rawPath=rawPath,
+            enabled=(directive == "SCENERY_PACK"),
+            sourceLineNumber=sourceLineNumber,
+        )
+        classify_entry(entry, customSceneryDir)
+        entries.append(entry)
+
+    # Provide a standard X-Plane header fallback when saving a file that lacked one.
+    normalizedHeaderLines = (
+        headerLines if headerLines and isHeaderValid else ["I", "1000 Version", "SCENERY", ""]
+    )
+
+    return SceneryFile(
+        path=resolvedPath,
+        headerLines=normalizedHeaderLines,
+        entries=entries,
+        newline=newline,
+        isHeaderValid=isHeaderValid,
+        malformedLines=malformedLines,
+        hasEncodingErrors=hasEncodingErrors,
+        hasNullBytes=hasNullBytes,
+        hasUtf8Bom=hasUtf8Bom,
+    )
+
+
+def backup_scenery_file(iniPath: Path | str, now: datetime | None = None) -> Path:
+    """Create a dated backup next to scenery_packs.ini without overwriting prior backups.
+
+    Naming format:
+        - First backup of the day: <stem>_bakYYYYMMDD<suffix>
+        - Subsequent backups same day: <stem>_bakYYYYMMDD_HHMMSS<suffix>
+        - Same-second collisions: <stem>_bakYYYYMMDD_HHMMSS_<counter><suffix>
+
+    Parameters:
+        iniPath: Source scenery_packs.ini file to back up.
+        now: Optional datetime override (useful for deterministic testing).
+
+    Returns:
+        Path to the newly created backup file.
+    """
+    sourcePath = Path(iniPath)
+    if not sourcePath.exists():
+        raise FileNotFoundError(f"Cannot back up missing file: {sourcePath}")
+    if sourcePath.is_dir():
+        raise IsADirectoryError(f"Cannot back up a directory: {sourcePath}")
+
+    timestamp = now or datetime.now()
+    fileStem = sourcePath.stem
+    fileSuffix = sourcePath.suffix or ".ini"
+    dateTag = timestamp.strftime("%Y%m%d")
+    backupPath = sourcePath.with_name(f"{fileStem}_bak{dateTag}{fileSuffix}")
+
+    if backupPath.exists():
+        fullTimestampTag = timestamp.strftime("%Y%m%d_%H%M%S")
+        backupPath = sourcePath.with_name(f"{fileStem}_bak{fullTimestampTag}{fileSuffix}")
+        collisionCounter = 1
+        while backupPath.exists():
+            backupPath = sourcePath.with_name(
+                f"{fileStem}_bak{fullTimestampTag}_{collisionCounter}{fileSuffix}"
+            )
+            collisionCounter += 1
+
+    shutil.copy2(sourcePath, backupPath)
+    return backupPath
 
 
 def save_scenery_file(
-    scenery_file: SceneryFile,
-    create_backup: bool = True,
+    sceneryFile: SceneryFile,
+    createBackup: bool = True,
     now: datetime | None = None,
 ) -> Path | None:
-    """Atomically write scenery_packs.ini, optionally creating a dated backup first."""
-    backup_path: Path | None = None
-    if create_backup and scenery_file.path.exists():
-        backup_path = backup_scenery_file(scenery_file.path, now=now)
+    """Atomically write scenery_packs.ini to disk, optionally creating a dated backup first.
 
-    header = list(scenery_file.header_lines)
-    # Ensure a blank line separates header from SCENERY_PACK entries
-    if header and header[-1].strip() != "":
-        header.append("")
+    Writes to a temporary file in the same directory and replaces the target atomically
+    so a crash or I/O error never truncates scenery_packs.ini. Preserves existing file
+    permissions when overwriting an existing file.
 
-    body = [entry.to_ini_line() for entry in scenery_file.entries]
-    content = scenery_file.newline.join(header + body) + scenery_file.newline
+    Parameters:
+        sceneryFile: Parsed and potentially modified SceneryFile to serialize.
+        createBackup: When True, create a dated backup before overwriting an existing file.
+        now: Optional datetime override passed to backup_scenery_file.
 
-    fd, tmp_name = tempfile.mkstemp(
-        prefix=".scenery_packs_", suffix=".tmp", dir=str(scenery_file.path.parent)
+    Returns:
+        Path to the created backup file, or None if no backup was created.
+    """
+    backupPath: Path | None = None
+    existingMode: int | None = None
+
+    if sceneryFile.path.exists():
+        if sceneryFile.path.is_dir():
+            raise IsADirectoryError(f"Cannot save over a directory: {sceneryFile.path}")
+        existingMode = sceneryFile.path.stat().st_mode
+        if createBackup:
+            backupPath = backup_scenery_file(sceneryFile.path, now=now)
+
+    headerLines = list(sceneryFile.headerLines)
+    if not headerLines:
+        headerLines = ["I", "1000 Version", "SCENERY", ""]
+    # Ensure a blank line separates the header from the first SCENERY_PACK line.
+    if headerLines[-1].strip() != "":
+        headerLines.append("")
+
+    bodyLines = [entry.to_ini_line() for entry in sceneryFile.entries]
+    serializedContent = sceneryFile.newline.join(headerLines + bodyLines) + sceneryFile.newline
+
+    tempFileDescriptor, tempFilePath = tempfile.mkstemp(
+        prefix=".scenery_packs_",
+        suffix=".tmp",
+        dir=str(sceneryFile.path.parent),
     )
     try:
-        with os.fdopen(fd, "wb") as tmp_file:
-            tmp_file.write(content.encode("utf-8"))
-        os.replace(tmp_name, scenery_file.path)
+        with os.fdopen(tempFileDescriptor, "wb") as tempFile:
+            tempFile.write(serializedContent.encode("utf-8"))
+        if existingMode is not None:
+            try:
+                os.chmod(tempFilePath, existingMode)
+            except OSError:
+                pass
+        os.replace(tempFilePath, sceneryFile.path)
     except Exception:
-        if os.path.exists(tmp_name):
-            os.unlink(tmp_name)
+        if os.path.exists(tempFilePath):
+            os.unlink(tempFilePath)
         raise
 
-    return backup_path
+    return backupPath
 
 
-def _sort_key(entry: SceneryEntry) -> tuple:
-    cat = entry.category
-    low = entry.name.lower()
-    if cat == Category.SIMHEAVEN:
-        cont = (entry.continent or "zzz").lower()
-        layer = entry.layer_num if entry.layer_num is not None else 999
-        return (cat.tier, cont, layer, low)
-    if cat == Category.NON_SCENERY:
-        return (cat.tier, 0, 0, low)
-    return (cat.tier, 0, 0, low)
+# ---------------------------------------------------------------------------
+# Sorting and folder discovery
+# ---------------------------------------------------------------------------
+
+
+def _sort_key(entry: SceneryEntry) -> tuple[int, str, int, str]:
+    """Compute a consistent, type-safe sort key for X-Plane 12 scenery load order.
+
+    Sort priority:
+        1. Category tier (airports -> landmarks -> global -> simHeaven -> libs -> overlays -> ortho)
+        2. simHeaven continent name (alphabetical, empty string for non-simHeaven packs)
+        3. simHeaven numeric layer (01..13, 0 for non-simHeaven packs)
+        4. Pack display name (case-insensitive alphabetical tie-breaker)
+    """
+    entryCategory = entry.category
+    lowerName = entry.name.lower()
+    if entryCategory == Category.SIMHEAVEN:
+        continentKey = (entry.continent or "zzz").lower()
+        layerSortValue = entry.layerNumber if entry.layerNumber is not None else 999
+        return (entryCategory.tier, continentKey, layerSortValue, lowerName)
+    return (entryCategory.tier, "", 0, lowerName)
 
 
 def sort_entries(entries: Iterable[SceneryEntry]) -> list[SceneryEntry]:
-    """Return entries ordered according to X-Plane 12 + simHeaven + XPME/AutoOrtho rules.
+    """Return a new list of entries sorted by X-Plane 12, simHeaven, XPME, and AutoOrtho rules.
 
-    Dividers are omitted from automatic sorting only if present? No — keep them in their
-    current position? Actually placing dividers at the top would look odd; move non-dividers
-    sorted cleanly while keeping existing dividers grouped? Best UX: drop dividers only if user
-    wants — here we keep dividers at the top (tier 0) or better, group them out with category
-    preserving all entries so nothing is silently deleted!
+    All entries (including dividers and disabled packs) are preserved so nothing is
+    silently deleted during sorting.
     """
     return sorted(entries, key=_sort_key)
 
 
-def add_unlisted_folder(scenery_file: SceneryFile, folder_name: str, enabled: bool = True) -> SceneryEntry:
-    """Create a classified SceneryEntry for a Custom Scenery folder and append it."""
-    entry = SceneryEntry(raw_path=f"Custom Scenery/{folder_name}/", enabled=enabled)
-    classify_entry(entry, scenery_file.custom_scenery_dir)
-    scenery_file.entries.append(entry)
+def add_unlisted_folder(
+    sceneryFile: SceneryFile, folderName: str, enabled: bool = True
+) -> SceneryEntry:
+    """Create a classified SceneryEntry for a Custom Scenery folder and append it to sceneryFile.
+
+    Parameters:
+        sceneryFile: Target SceneryFile to update in place.
+        folderName: Name of the subfolder/symlink inside Custom Scenery.
+        enabled: Whether the new entry starts enabled (SCENERY_PACK) or disabled.
+
+    Returns:
+        The newly created and classified SceneryEntry.
+    """
+    cleanedFolderName = folderName.strip().strip("/\\")
+    entry = SceneryEntry(rawPath=f"Custom Scenery/{cleanedFolderName}/", enabled=enabled)
+    classify_entry(entry, sceneryFile.customSceneryDir)
+    sceneryFile.entries.append(entry)
     return entry
 
 
-def find_unlisted_folders(scenery_file: SceneryFile) -> list[str]:
-    """Return directory/symlink names in Custom Scenery/ that are missing from the ini."""
-    cs_dir = scenery_file.custom_scenery_dir
-    if not cs_dir.is_dir():
+def find_unlisted_folders(sceneryFile: SceneryFile) -> list[str]:
+    """Return folder/symlink names in Custom Scenery/ that are not listed in scenery_packs.ini.
+
+    Hidden entries (starting with '.') are ignored. Returns an empty list if the
+    directory does not exist or cannot be read.
+    """
+    customSceneryDir = sceneryFile.customSceneryDir
+    if not customSceneryDir.is_dir():
         return []
-    listed = {e.name for e in scenery_file.entries if e.is_local_custom_scenery}
-    unlisted: list[str] = []
-    for child in sorted(cs_dir.iterdir(), key=lambda p: p.name.lower()):
-        if child.name.startswith("."):
+
+    listedLowerNames = {
+        entry.name.lower() for entry in sceneryFile.entries if entry.isLocalCustomScenery
+    }
+    unlistedFolders: list[str] = []
+
+    try:
+        children = sorted(customSceneryDir.iterdir(), key=lambda childPath: childPath.name.lower())
+    except OSError:
+        return []
+
+    for childPath in children:
+        if childPath.name.startswith("."):
             continue
-        if child.name in listed:
+        if childPath.name.lower() in listedLowerNames:
             continue
-        if child.is_dir() or child.is_symlink():
-            unlisted.append(child.name)
-    return unlisted
+        try:
+            if childPath.is_dir() or childPath.is_symlink():
+                unlistedFolders.append(childPath.name)
+        except OSError:
+            continue
+
+    return unlistedFolders
+
+
+# ---------------------------------------------------------------------------
+# Validation engine and CLI report formatter
+# ---------------------------------------------------------------------------
 
 
 def _add_issue(report: CheckReport, issue: Issue) -> None:
+    """Append an Issue to report and index it under report.issuesByEntryIndex when applicable."""
     report.issues.append(issue)
-    if issue.line_index is not None:
-        report.entry_issues.setdefault(issue.line_index, []).append(issue)
+    if issue.entryIndex is not None:
+        report.issuesByEntryIndex.setdefault(issue.entryIndex, []).append(issue)
 
 
-def check_scenery_file(scenery_file: SceneryFile) -> CheckReport:
-    """Run ordering, dependency, disk, and conflict checks on a parsed SceneryFile."""
+def check_scenery_file(sceneryFile: SceneryFile) -> CheckReport:
+    """Run file integrity, ordering, dependency, disk, and conflict checks on a SceneryFile.
+
+    Checks performed:
+        1. File encoding, NUL bytes, UTF-8 BOM, header validity, and malformed lines
+        2. Duplicate entries (case-insensitive)
+        3. Presence and enabled status of *GLOBAL_AIRPORTS*
+        4. Per-entry path validity, disk existence, symlink status, and readability
+        5. Relative ordering against *GLOBAL_AIRPORTS*
+        6. simHeaven 00-disable placement above all other simHeaven packs
+        7. simHeaven internal layer sequence (01 -> 13) per continent
+        8. Overlay ordering relative to simHeaven
+        9. Ortho/Mesh ordering relative to overlays and simHeaven
+       10. Dual simHeaven Europe 01-bridges mesh variant conflict
+       11. simHeaven_X-WORLD-Pro_Library XP12_libs link verification
+       12. Unlisted folders/symlinks present in Custom Scenery/
+    """
     report = CheckReport()
-    entries = scenery_file.entries
+    entries = sceneryFile.entries
 
-    # 1. Header check
-    if not scenery_file.header_valid:
+    # 1a. Binary content, encoding, and BOM checks.
+    if sceneryFile.hasNullBytes:
+        _add_issue(
+            report,
+            Issue(
+                Severity.ERROR,
+                "binary_file_content",
+                "File contains NUL bytes and may be binary or corrupted.",
+            ),
+        )
+    if sceneryFile.hasEncodingErrors:
+        _add_issue(
+            report,
+            Issue(
+                Severity.WARNING,
+                "invalid_utf8_encoding",
+                "File contained invalid UTF-8 byte sequences that were replaced during reading.",
+            ),
+        )
+    if sceneryFile.hasUtf8Bom:
+        _add_issue(
+            report,
+            Issue(
+                Severity.INFO,
+                "utf8_bom_detected",
+                "File starts with a UTF-8 BOM; saving will rewrite it as plain UTF-8.",
+            ),
+        )
+
+    # 1b. Header validation.
+    if not sceneryFile.isHeaderValid:
         _add_issue(
             report,
             Issue(
                 Severity.ERROR,
                 "invalid_header",
-                "Header should start with 'I', '1000 Version', and 'SCENERY'.",
+                "Header should start with 'I' (or 'A'), '1000 Version', and 'SCENERY'.",
             ),
         )
 
-    # 2. Duplicate entries
-    seen: dict[str, int] = {}
-    for idx, entry in enumerate(entries):
-        key = entry.name.lower()
-        if key in seen:
+    # 1c. Malformed or unrecognized lines captured during parsing.
+    for malformed in sceneryFile.malformedLines:
+        previewText = malformed.rawLine.strip()
+        if len(previewText) > 80:
+            previewText = f"{previewText[:77]}..."
+        _add_issue(
+            report,
+            Issue(
+                Severity.WARNING,
+                "malformed_line",
+                f"Line {malformed.lineNumber}: {malformed.reason} Content: '{previewText}'",
+                sourceLineNumber=malformed.lineNumber,
+            ),
+        )
+
+    # 2. Duplicate entries (case-insensitive).
+    seenByLowerName: dict[str, int] = {}
+    for entryIndex, entry in enumerate(entries):
+        lowerName = entry.name.lower()
+        if not lowerName:
+            continue
+        if lowerName in seenByLowerName:
+            firstIndex = seenByLowerName[lowerName]
             _add_issue(
                 report,
                 Issue(
                     Severity.WARNING,
                     "duplicate_entry",
-                    f"Duplicate entry '{entry.name}' (already at #{seen[key] + 1}).",
-                    entry_name=entry.name,
-                    line_index=idx,
+                    f"Duplicate entry '{entry.name}' (already at #{firstIndex + 1}).",
+                    entryName=entry.name,
+                    entryIndex=entryIndex,
+                    sourceLineNumber=entry.sourceLineNumber,
                 ),
             )
         else:
-            seen[key] = idx
+            seenByLowerName[lowerName] = entryIndex
 
-    # 3. Locate *GLOBAL_AIRPORTS*
-    ga_indices = [i for i, e in enumerate(entries) if e.category == Category.GLOBAL_AIRPORTS]
-    ga_idx: int | None = ga_indices[0] if ga_indices else None
-    if ga_idx is None:
+    # 3. Locate *GLOBAL_AIRPORTS*.
+    globalAirportsIndices = [
+        index for index, entry in enumerate(entries) if entry.category == Category.GLOBAL_AIRPORTS
+    ]
+    globalAirportsIndex: int | None = globalAirportsIndices[0] if globalAirportsIndices else None
+    if globalAirportsIndex is None:
         _add_issue(
             report,
             Issue(
@@ -536,61 +958,93 @@ def check_scenery_file(scenery_file: SceneryFile) -> CheckReport:
                 "Missing 'SCENERY_PACK *GLOBAL_AIRPORTS*' entry.",
             ),
         )
-    elif not entries[ga_idx].enabled:
+    elif not entries[globalAirportsIndex].enabled:
         _add_issue(
             report,
             Issue(
                 Severity.WARNING,
                 "disabled_global_airports",
                 "'*GLOBAL_AIRPORTS*' is disabled; default airports will not load.",
-                entry_name=GLOBAL_AIRPORTS_TOKEN,
-                line_index=ga_idx,
+                entryName=GLOBAL_AIRPORTS_TOKEN,
+                entryIndex=globalAirportsIndex,
+                sourceLineNumber=entries[globalAirportsIndex].sourceLineNumber,
             ),
         )
 
-    # Track simHeaven & overlay/ortho indices for relative checks
-    enabled_sh_indices = [
-        i for i, e in enumerate(entries) if e.category == Category.SIMHEAVEN and e.enabled
+    # Pre-compute reference indices for relative ordering checks.
+    enabledSimHeavenIndices = [
+        index
+        for index, entry in enumerate(entries)
+        if entry.category == Category.SIMHEAVEN and entry.enabled
     ]
-    first_sh_idx = enabled_sh_indices[0] if enabled_sh_indices else None
-    last_sh_idx = enabled_sh_indices[-1] if enabled_sh_indices else None
+    firstSimHeavenIndex = enabledSimHeavenIndices[0] if enabledSimHeavenIndices else None
+    lastSimHeavenIndex = enabledSimHeavenIndices[-1] if enabledSimHeavenIndices else None
 
-    enabled_overlay_indices = [
-        i for i, e in enumerate(entries) if e.category == Category.OVERLAY and e.enabled
+    enabledOverlayIndices = [
+        index
+        for index, entry in enumerate(entries)
+        if entry.category == Category.OVERLAY and entry.enabled
     ]
-    first_overlay_idx = enabled_overlay_indices[0] if enabled_overlay_indices else None
+    firstOverlayIndex = enabledOverlayIndices[0] if enabledOverlayIndices else None
 
-    # Track simHeaven layers per continent
-    last_layer_by_continent: dict[str, tuple[int, str, int]] = {}
+    # Track the highest simHeaven layer seen so far for each continent (lowercase key).
+    lastLayerByContinent: dict[str, tuple[int, str, int]] = {}
 
-    for idx, entry in enumerate(entries):
+    for entryIndex, entry in enumerate(entries):
         if entry.category == Category.DIVIDER:
             continue
 
-        # 4. Disk & symlink checks
-        if entry.disk_status == DiskStatus.MISSING:
+        # 4. Path validity, disk existence, symlink, and folder-content checks.
+        if entry.diskStatus == DiskStatus.INVALID_PATH:
+            _add_issue(
+                report,
+                Issue(
+                    Severity.ERROR,
+                    "invalid_entry_path",
+                    f"Entry has an invalid or unsafe path: '{entry.rawPath}'.",
+                    entryName=entry.name or entry.rawPath,
+                    entryIndex=entryIndex,
+                    sourceLineNumber=entry.sourceLineNumber,
+                ),
+            )
+            continue
+        if entry.diskStatus == DiskStatus.UNREADABLE:
+            _add_issue(
+                report,
+                Issue(
+                    Severity.ERROR,
+                    "unreadable_on_disk",
+                    f"'{entry.name}' could not be read due to filesystem permissions or an OS error.",
+                    entryName=entry.name,
+                    entryIndex=entryIndex,
+                    sourceLineNumber=entry.sourceLineNumber,
+                ),
+            )
+        elif entry.diskStatus == DiskStatus.MISSING:
             _add_issue(
                 report,
                 Issue(
                     Severity.ERROR,
                     "missing_on_disk",
                     f"'{entry.name}' does not exist on disk.",
-                    entry_name=entry.name,
-                    line_index=idx,
+                    entryName=entry.name,
+                    entryIndex=entryIndex,
+                    sourceLineNumber=entry.sourceLineNumber,
                 ),
             )
-        elif entry.disk_status == DiskStatus.BROKEN_SYMLINK:
+        elif entry.diskStatus == DiskStatus.BROKEN_SYMLINK:
             _add_issue(
                 report,
                 Issue(
                     Severity.WARNING,
                     "broken_symlink",
-                    f"'{entry.name}' is a broken symlink (-> {entry.symlink_target or '?'}).",
-                    entry_name=entry.name,
-                    line_index=idx,
+                    f"'{entry.name}' is a broken symlink (-> {entry.symlinkTarget or '?'}).",
+                    entryName=entry.name,
+                    entryIndex=entryIndex,
+                    sourceLineNumber=entry.sourceLineNumber,
                 ),
             )
-        elif entry.disk_status == DiskStatus.BROKEN_SYMLINK_OFFLINE:
+        elif entry.diskStatus == DiskStatus.BROKEN_SYMLINK_OFFLINE:
             _add_issue(
                 report,
                 Issue(
@@ -598,130 +1052,140 @@ def check_scenery_file(scenery_file: SceneryFile) -> CheckReport:
                     "offline_symlink",
                     f"'{entry.name}' symlink target is currently unmounted/empty "
                     f"(expected while XPMapEnhancement/AutoOrtho is stopped).",
-                    entry_name=entry.name,
-                    line_index=idx,
+                    entryName=entry.name,
+                    entryIndex=entryIndex,
+                    sourceLineNumber=entry.sourceLineNumber,
                 ),
             )
-        elif entry.disk_status == DiskStatus.EMPTY and entry.category == Category.NON_SCENERY:
-            sev = Severity.WARNING if entry.enabled else Severity.INFO
+        elif entry.diskStatus == DiskStatus.EMPTY and entry.category == Category.NON_SCENERY:
+            issueSeverity = Severity.WARNING if entry.enabled else Severity.INFO
             _add_issue(
                 report,
                 Issue(
-                    sev,
+                    issueSeverity,
                     "non_scenery_folder",
                     f"'{entry.name}' has no 'Earth nav data' or 'library.txt' "
                     f"(docs/add-ons or non-scenery folder — consider disabling or moving out).",
-                    entry_name=entry.name,
-                    line_index=idx,
+                    entryName=entry.name,
+                    entryIndex=entryIndex,
+                    sourceLineNumber=entry.sourceLineNumber,
                 ),
             )
-        elif entry.disk_status == DiskStatus.EMPTY and entry.category == Category.SIMHEAVEN:
+        elif entry.diskStatus == DiskStatus.EMPTY and entry.category == Category.SIMHEAVEN:
             _add_issue(
                 report,
                 Issue(
                     Severity.INFO,
                     "empty_simheaven",
                     f"'{entry.name}' is currently an empty placeholder folder.",
-                    entry_name=entry.name,
-                    line_index=idx,
+                    entryName=entry.name,
+                    entryIndex=entryIndex,
+                    sourceLineNumber=entry.sourceLineNumber,
                 ),
             )
 
-        # 5. Relative ordering checks against *GLOBAL_AIRPORTS*
-        if ga_idx is not None:
+        # 5. Relative ordering checks against *GLOBAL_AIRPORTS*.
+        if globalAirportsIndex is not None:
             if entry.category in (Category.CUSTOM_AIRPORT, Category.XP_AIRPORT, Category.XP_LANDMARK):
-                if idx > ga_idx:
-                    sev = Severity.ERROR if entry.enabled else Severity.INFO
+                if entryIndex > globalAirportsIndex:
+                    issueSeverity = Severity.ERROR if entry.enabled else Severity.INFO
                     _add_issue(
                         report,
                         Issue(
-                            sev,
+                            issueSeverity,
                             "airport_or_landmark_below_global",
                             f"'{entry.name}' ({entry.category.label}) is below '*GLOBAL_AIRPORTS*' "
                             f"and should be above it.",
-                            entry_name=entry.name,
-                            line_index=idx,
+                            entryName=entry.name,
+                            entryIndex=entryIndex,
+                            sourceLineNumber=entry.sourceLineNumber,
                         ),
                     )
             elif entry.category in (Category.SIMHEAVEN, Category.SIMHEAVEN_DISABLE):
-                if idx < ga_idx:
-                    if entry.disk_status == DiskStatus.EMPTY:
-                        sev = Severity.WARNING
+                if entryIndex < globalAirportsIndex:
+                    if entry.diskStatus == DiskStatus.EMPTY:
+                        issueSeverity = Severity.WARNING
                     else:
-                        sev = Severity.ERROR if entry.enabled else Severity.INFO
+                        issueSeverity = Severity.ERROR if entry.enabled else Severity.INFO
                     _add_issue(
                         report,
                         Issue(
-                            sev,
+                            issueSeverity,
                             "simheaven_above_global",
                             f"'{entry.name}' is above '*GLOBAL_AIRPORTS*'; simHeaven packs belong below it.",
-                            entry_name=entry.name,
-                            line_index=idx,
+                            entryName=entry.name,
+                            entryIndex=entryIndex,
+                            sourceLineNumber=entry.sourceLineNumber,
                         ),
                     )
             elif entry.category == Category.ORTHO_MESH:
-                if idx < ga_idx:
-                    sev = Severity.ERROR if entry.enabled else Severity.INFO
+                if entryIndex < globalAirportsIndex:
+                    issueSeverity = Severity.ERROR if entry.enabled else Severity.INFO
                     _add_issue(
                         report,
                         Issue(
-                            sev,
+                            issueSeverity,
                             "ortho_above_global",
                             f"'{entry.name}' ({entry.category.label}) is above '*GLOBAL_AIRPORTS*'; "
                             f"mesh/ortho packs will hide airports and overlays.",
-                            entry_name=entry.name,
-                            line_index=idx,
+                            entryName=entry.name,
+                            entryIndex=entryIndex,
+                            sourceLineNumber=entry.sourceLineNumber,
                         ),
                     )
             elif entry.category == Category.OVERLAY:
-                if idx < ga_idx:
-                    sev = Severity.ERROR if entry.enabled else Severity.INFO
+                if entryIndex < globalAirportsIndex:
+                    issueSeverity = Severity.ERROR if entry.enabled else Severity.INFO
                     _add_issue(
                         report,
                         Issue(
-                            sev,
+                            issueSeverity,
                             "overlay_above_global",
                             f"'{entry.name}' ({entry.category.label}) is above '*GLOBAL_AIRPORTS*'.",
-                            entry_name=entry.name,
-                            line_index=idx,
+                            entryName=entry.name,
+                            entryIndex=entryIndex,
+                            sourceLineNumber=entry.sourceLineNumber,
                         ),
                     )
 
-        # 6. simHeaven 00-disable must be above other simHeaven packs
+        # 6. simHeaven 00-disable must appear above all other simHeaven packs.
         if entry.category == Category.SIMHEAVEN_DISABLE and entry.enabled:
-            if first_sh_idx is not None and idx > first_sh_idx:
+            if firstSimHeavenIndex is not None and entryIndex > firstSimHeavenIndex:
                 _add_issue(
                     report,
                     Issue(
                         Severity.ERROR,
                         "simheaven_disable_order",
                         f"'{entry.name}' must be above all other simHeaven packs to take effect.",
-                        entry_name=entry.name,
-                        line_index=idx,
+                        entryName=entry.name,
+                        entryIndex=entryIndex,
+                        sourceLineNumber=entry.sourceLineNumber,
                     ),
                 )
 
-        # 7. simHeaven internal layer order within the same continent
-        if entry.category == Category.SIMHEAVEN and entry.continent and entry.layer_num is not None:
-            prev = last_layer_by_continent.get(entry.continent)
-            if prev is not None and entry.layer_num < prev[0]:
+        # 7. simHeaven internal layer ordering (01 -> 13) within the same continent.
+        if entry.category == Category.SIMHEAVEN and entry.continent and entry.layerNumber is not None:
+            continentKey = entry.continent.lower()
+            previousLayerInfo = lastLayerByContinent.get(continentKey)
+            if previousLayerInfo is not None and entry.layerNumber < previousLayerInfo[0]:
                 _add_issue(
                     report,
                     Issue(
                         Severity.WARNING,
                         "simheaven_layer_order",
-                        f"'{entry.name}' (layer {entry.layer_num:02d}) is below '{prev[1]}' "
-                        f"(layer {prev[0]:02d}); layers should run 01 -> 13.",
-                        entry_name=entry.name,
-                        line_index=idx,
+                        f"'{entry.name}' (layer {entry.layerNumber:02d}) is below '{previousLayerInfo[1]}' "
+                        f"(layer {previousLayerInfo[0]:02d}); layers should run 01 -> 13.",
+                        entryName=entry.name,
+                        entryIndex=entryIndex,
+                        sourceLineNumber=entry.sourceLineNumber,
                     ),
                 )
             else:
-                last_layer_by_continent[entry.continent] = (entry.layer_num, entry.name, idx)
+                lastLayerByContinent[continentKey] = (entry.layerNumber, entry.name, entryIndex)
 
-        # 8. Overlay vs simHeaven & Ortho checks
+        # 8. Overlay ordering relative to simHeaven packs.
         if entry.category == Category.OVERLAY and entry.enabled:
-            if last_sh_idx is not None and idx < last_sh_idx:
+            if lastSimHeavenIndex is not None and entryIndex < lastSimHeavenIndex:
                 _add_issue(
                     report,
                     Issue(
@@ -729,45 +1193,52 @@ def check_scenery_file(scenery_file: SceneryFile) -> CheckReport:
                         "overlay_above_simheaven",
                         f"'{entry.name}' is above simHeaven packs; place overlays below simHeaven "
                         f"and above ortho/mesh packs.",
-                        entry_name=entry.name,
-                        line_index=idx,
+                        entryName=entry.name,
+                        entryIndex=entryIndex,
+                        sourceLineNumber=entry.sourceLineNumber,
                     ),
                 )
 
-        # 9. Ortho/Mesh vs Overlay & simHeaven checks
+        # 9. Ortho/Mesh ordering relative to overlays and simHeaven packs.
         if entry.category == Category.ORTHO_MESH and entry.enabled:
-            if first_overlay_idx is not None and idx < first_overlay_idx:
+            if firstOverlayIndex is not None and entryIndex < firstOverlayIndex:
                 _add_issue(
                     report,
                     Issue(
                         Severity.ERROR,
                         "ortho_above_overlay",
                         f"'{entry.name}' is above overlay packs and will block them from rendering.",
-                        entry_name=entry.name,
-                        line_index=idx,
+                        entryName=entry.name,
+                        entryIndex=entryIndex,
+                        sourceLineNumber=entry.sourceLineNumber,
                     ),
                 )
-            elif last_sh_idx is not None and idx < last_sh_idx:
+            elif lastSimHeavenIndex is not None and entryIndex < lastSimHeavenIndex:
                 _add_issue(
                     report,
                     Issue(
                         Severity.ERROR,
                         "ortho_above_simheaven",
                         f"'{entry.name}' is above simHeaven packs and will block them from rendering.",
-                        entry_name=entry.name,
-                        line_index=idx,
+                        entryName=entry.name,
+                        entryIndex=entryIndex,
+                        sourceLineNumber=entry.sourceLineNumber,
                     ),
                 )
 
-    # 10. Dual Europe bridge mesh check
-    o4xp_entries = [
-        (i, e) for i, e in enumerate(entries) if e.name == EUROPE_BRIDGE_O4XP and e.enabled
+    # 10. Dual simHeaven Europe 01-bridges mesh variant conflict check.
+    ortho4xpBridgeEntries = [
+        (index, entry)
+        for index, entry in enumerate(entries)
+        if entry.name.lower() == EUROPE_BRIDGE_O4XP.lower() and entry.enabled
     ]
-    xp12_entries = [
-        (i, e) for i, e in enumerate(entries) if e.name == EUROPE_BRIDGE_XP12 and e.enabled
+    xp12BridgeEntries = [
+        (index, entry)
+        for index, entry in enumerate(entries)
+        if entry.name.lower() == EUROPE_BRIDGE_XP12.lower() and entry.enabled
     ]
-    if o4xp_entries and xp12_entries:
-        for i, e in (o4xp_entries[0], xp12_entries[0]):
+    if ortho4xpBridgeEntries and xp12BridgeEntries:
+        for bridgeIndex, bridgeEntry in (ortho4xpBridgeEntries[0], xp12BridgeEntries[0]):
             _add_issue(
                 report,
                 Issue(
@@ -775,70 +1246,98 @@ def check_scenery_file(scenery_file: SceneryFile) -> CheckReport:
                     "dual_europe_bridges",
                     "Both Europe bridge mesh variants (O4XP-Mesh and XP12-Mesh) are enabled. "
                     "Disable the one that does not match your Europe terrain mesh.",
-                    entry_name=e.name,
-                    line_index=i,
+                    entryName=bridgeEntry.name,
+                    entryIndex=bridgeIndex,
+                    sourceLineNumber=bridgeEntry.sourceLineNumber,
                 ),
             )
 
-    # 11. simHeaven_X-WORLD-Pro_Library XP12_libs symlink check
-    lib_dir = scenery_file.custom_scenery_dir / "simHeaven_X-WORLD-Pro_Library"
-    if lib_dir.is_dir():
-        xp12_libs = lib_dir / "XP12_libs"
-        if not xp12_libs.exists():
-            lib_idx = next(
-                (i for i, e in enumerate(entries) if e.name == "simHeaven_X-WORLD-Pro_Library"),
+    # 11. simHeaven_X-WORLD-Pro_Library XP12_libs symlink check.
+    simHeavenLibraryDir = sceneryFile.customSceneryDir / SIMHEAVEN_LIBRARY_NAME
+    try:
+        hasLibraryDir = simHeavenLibraryDir.is_dir()
+    except OSError:
+        hasLibraryDir = False
+
+    if hasLibraryDir:
+        xp12LibsPath = simHeavenLibraryDir / "XP12_libs"
+        try:
+            xp12LibsExists = xp12LibsPath.exists()
+        except OSError:
+            xp12LibsExists = False
+
+        if not xp12LibsExists:
+            simHeavenLibraryIndex = next(
+                (
+                    index
+                    for index, entry in enumerate(entries)
+                    if entry.name.lower() == SIMHEAVEN_LIBRARY_NAME.lower()
+                ),
                 None,
             )
+            isLibraryDisabled = (
+                simHeavenLibraryIndex is not None and not entries[simHeavenLibraryIndex].enabled
+            )
+            issueSeverity = Severity.INFO if isLibraryDisabled else Severity.ERROR
             _add_issue(
                 report,
                 Issue(
-                    Severity.ERROR,
+                    issueSeverity,
                     "missing_xp12_libs",
-                    "simHeaven_X-WORLD-Pro_Library is missing a valid 'XP12_libs' link. "
+                    f"{SIMHEAVEN_LIBRARY_NAME} is missing a valid 'XP12_libs' link. "
                     "Run install_XWP_Linux_Mac.sh inside that folder.",
-                    entry_name="simHeaven_X-WORLD-Pro_Library",
-                    line_index=lib_idx,
+                    entryName=SIMHEAVEN_LIBRARY_NAME,
+                    entryIndex=simHeavenLibraryIndex,
                 ),
             )
 
-    # 12. Unlisted folders on disk
-    report.unlisted_folders = find_unlisted_folders(scenery_file)
-    if report.unlisted_folders:
+    # 12. Unlisted folders/symlinks in Custom Scenery/ not yet in scenery_packs.ini.
+    report.unlistedFolders = find_unlisted_folders(sceneryFile)
+    if report.unlistedFolders:
         _add_issue(
             report,
             Issue(
                 Severity.INFO,
                 "unlisted_folders",
-                f"{len(report.unlisted_folders)} folder(s)/symlink(s) in Custom Scenery are not listed "
-                f"in scenery_packs.ini: {', '.join(report.unlisted_folders)}",
+                f"{len(report.unlistedFolders)} folder(s)/symlink(s) in Custom Scenery are not listed "
+                f"in scenery_packs.ini: {', '.join(report.unlistedFolders)}",
             ),
         )
 
     return report
 
 
-def format_report_text(scenery_file: SceneryFile, report: CheckReport) -> str:
-    """Format a human-readable CLI summary of the check report."""
-    lines = [
-        f"File: {scenery_file.path}",
-        f"Entries: {len(scenery_file.entries)} "
-        f"({sum(1 for e in scenery_file.entries if e.enabled)} enabled, "
-        f"{sum(1 for e in scenery_file.entries if not e.enabled)} disabled)",
-        f"Issues: {report.error_count} error(s), {report.warning_count} warning(s), {report.info_count} info",
+def format_report_text(sceneryFile: SceneryFile, report: CheckReport) -> str:
+    """Format a human-readable CLI summary of a SceneryFile validation CheckReport.
+
+    Parameters:
+        sceneryFile: The checked SceneryFile.
+        report: Validation CheckReport produced by check_scenery_file.
+
+    Returns:
+        Multi-line formatted report string grouped by severity.
+    """
+    enabledCount = sum(1 for entry in sceneryFile.entries if entry.enabled)
+    disabledCount = len(sceneryFile.entries) - enabledCount
+
+    outputLines = [
+        f"File: {sceneryFile.path}",
+        f"Entries: {len(sceneryFile.entries)} ({enabledCount} enabled, {disabledCount} disabled)",
+        f"Issues: {report.errorCount} error(s), {report.warningCount} warning(s), {report.infoCount} info",
         "",
     ]
     if not report.issues:
-        lines.append("All checks passed — scenery_packs.ini looks great!")
-        return "\n".join(lines)
+        outputLines.append("All checks passed — scenery_packs.ini looks great!")
+        return "\n".join(outputLines)
 
-    for sev in (Severity.ERROR, Severity.WARNING, Severity.INFO):
-        group = [i for i in report.issues if i.severity == sev]
-        if not group:
+    for severityLevel in (Severity.ERROR, Severity.WARNING, Severity.INFO):
+        groupedIssues = [issue for issue in report.issues if issue.severity == severityLevel]
+        if not groupedIssues:
             continue
-        lines.append(f"[{sev.value.upper()}] ({len(group)})")
-        for issue in group:
-            loc = f" (#{issue.line_index + 1})" if issue.line_index is not None else ""
-            lines.append(f"  - {issue.message}{loc}")
-        lines.append("")
+        outputLines.append(f"[{severityLevel.value.upper()}] ({len(groupedIssues)})")
+        for issue in groupedIssues:
+            locationSuffix = f" (#{issue.entryIndex + 1})" if issue.entryIndex is not None else ""
+            outputLines.append(f"  - {issue.message}{locationSuffix}")
+        outputLines.append("")
 
-    return "\n".join(lines).rstrip()
+    return "\n".join(outputLines).rstrip()

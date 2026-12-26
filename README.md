@@ -1,8 +1,11 @@
 # X-Plane 12 Scenery Manager
 
-Python/Tkinter desktop tool (and CLI checker) to inspect, back up, reorder, and enable/disable entries in X-Plane 12's `scenery_packs.ini`.
+> **Disclosure:** This project was developed with AI assistance.
 
-Supports:
+Python/Tkinter desktop tool (and CLI checker) to inspect, validate, back up, reorder, and enable/disable entries in X-Plane 12's `scenery_packs.ini`.
+
+## Supported Scenery & Checks
+
 - Custom & Aerosoft/Orbx airports
 - Laminar `X-Plane Airports - *` and `X-Plane Landmarks - *`
 - `*GLOBAL_AIRPORTS*`
@@ -10,10 +13,15 @@ Supports:
 - **XPMapEnhancement** (`XPME_Overlays`, `XPME_*`, offline FUSE symlink awareness)
 - **AutoOrtho** (`yAutoOrtho_Overlays`, `z_autoortho`, `z_ao_*`, offline FUSE symlink awareness)
 - Ortho4XP / custom meshes & third-party libraries
+- **File & path robustness checks**:
+  - Validates X-Plane header (`I`/`A`, `1000 Version`, `SCENERY`) and detects UTF-8 BOMs (stripped cleanly on save)
+  - Flags unrecognized/malformed lines, bare directives, invalid UTF-8 bytes, and binary NUL bytes instead of silently dropping them
+  - Detects duplicate entries, missing/unreadable folders, broken or circular symlinks, Windows-style backslash paths, and empty or unsafe (`..`) paths
+  - Discovers unlisted folders/symlinks in `Custom Scenery/` so they can be added from the UI
 
 ## Requirements
 
-- Python 3.10+ with Tkinter (`python3-tk`) — no third-party packages required.
+- Python 3.10+ with Tkinter (`python3-tk`) — no third-party packages required (only `pytest` for running unit tests).
 
 ## Usage
 
@@ -37,9 +45,14 @@ python3 main.py --check
 python3 main.py --backup --check
 ```
 
-## Backups
+### CLI Exit Codes
+- `0` — Success / validation completed with no errors
+- `1` — Validation completed with one or more `ERROR`-level issues
+- `2` — File error (missing path, directory, unreadable/oversized file) or GUI launch failure
 
-Backups are saved next to `scenery_packs.ini` using the format `scenery_packs_bakYYYYMMDD.ini`. If a backup already exists for today, a timestamp (`_HHMMSS`) is appended so previous backups are never overwritten. Saving from the GUI always creates a backup automatically.
+## Backups & Safe Saving
+
+Backups are saved next to `scenery_packs.ini` using the format `scenery_packs_bakYYYYMMDD.ini`. If a backup already exists for today, a timestamp (`_HHMMSS`, plus a numeric suffix on same-second collisions) is appended so previous backups are never overwritten. Saving from the GUI always creates a backup automatically and writes atomically via a temporary file while preserving line endings and file permissions.
 
 ## Keyboard Shortcuts
 

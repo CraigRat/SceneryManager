@@ -24,543 +24,716 @@ from scenery_core import (
     sort_entries,
 )
 
+# ---------------------------------------------------------------------------
+# UI configuration options and theme palette
+# ---------------------------------------------------------------------------
 
-CATEGORY_FILTER_ALL = "All Categories"
-CATEGORY_FILTER_ISSUES = "Issues Only"
-CATEGORY_FILTER_SIMHEAVEN_GROUP = "simHeaven (All)"
+# Special category filter dropdown options shown above individual Category labels.
+CATEGORY_FILTER_ALL = "All Categories"  # Show every scenery entry regardless of category
+CATEGORY_FILTER_ISSUES = "Issues Only"  # Show only entries that have one or more validation issues
+CATEGORY_FILTER_SIMHEAVEN_GROUP = "simHeaven (All)"  # Show both simHeaven layers and 00-disable packs
 
-# KDE Breeze Dark palette (matches ~/.config/kdeglobals)
-THEME = {
-    "window_bg": "#202326",
-    "surface_bg": "#292c30",
-    "view_bg": "#141618",
-    "view_alt_bg": "#1d1f22",
-    "border": "#3a3f44",
-    "hover_bg": "#34393e",
-    "pressed_bg": "#1e5774",
-    "fg": "#fcfcfc",
-    "muted_fg": "#a1a9b1",
-    "disabled_fg": "#7d858d",
-    "accent": "#3daee9",
-    "accent_dark": "#1e5774",
-    "error_fg": "#f17985",
-    "error_bg": "#3d1e22",
-    "warning_fg": "#f6a244",
-    "warning_bg": "#3b2d18",
-    "info_fg": "#7ec8f2",
-    "info_bg": "#1b2f3d",
-    "global_bg": "#1e3c4f",
-    "disabled_row_bg": "#1a1c1f",
+# Radio button filter options in the bottom Validation Issues tab.
+SEVERITY_FILTER_OPTIONS = ("All", "Error", "Warning", "Info")
+
+# Maximum number of in-memory undo snapshots retained during an editing session.
+MAX_UNDO_HISTORY = 50
+
+# Initial window geometry and minimum usable dimensions (pixels).
+DEFAULT_WINDOW_GEOMETRY = "1180x760"
+MIN_WINDOW_WIDTH = 920
+MIN_WINDOW_HEIGHT = 560
+
+# Base window title (prefixed with '*' when unsaved changes exist).
+APP_TITLE = "X-Plane 12 Scenery Manager"
+
+# KDE Breeze Dark color palette options for all Tk and ttk widgets.
+THEME_PALETTE = {
+    "windowBg": "#202326",  # Primary window and frame background
+    "surfaceBg": "#292c30",  # Elevated control surface (buttons, headings, inactive tabs)
+    "viewBg": "#141618",  # Treeview and text entry background
+    "viewAltBg": "#1d1f22",  # Alternate list surface
+    "border": "#3a3f44",  # Widget outlines and separators
+    "hoverBg": "#34393e",  # Control hover fill
+    "pressedBg": "#1e5774",  # Control active/pressed fill
+    "foreground": "#fcfcfc",  # Primary text color
+    "mutedForeground": "#a1a9b1",  # Secondary/hint text color
+    "disabledForeground": "#7d858d",  # Disabled control and disabled scenery row text
+    "accent": "#3daee9",  # Focus ring and active tab accent
+    "accentDark": "#1e5774",  # Selection highlight and primary Save button fill
+    "errorForeground": "#f17985",  # Error row text color
+    "errorBg": "#3d1e22",  # Error row background tint
+    "warningForeground": "#f6a244",  # Warning row text color
+    "warningBg": "#3b2d18",  # Warning row background tint
+    "infoForeground": "#7ec8f2",  # Info row text color
+    "infoBg": "#1b2f3d",  # Info row background tint
+    "globalAirportsBg": "#1e3c4f",  # Highlight tint for *GLOBAL_AIRPORTS* anchor row
+    "disabledRowBg": "#1a1c1f",  # Muted background tint for disabled scenery rows
 }
 
 
 class SceneryManagerApp:
-    def __init__(self, root: tk.Tk, ini_path: Path | None = None) -> None:
-        self.root = root
-        self.root.title("X-Plane 12 Scenery Manager")
-        self.root.geometry("1180x760")
-        self.root.minsize(920, 560)
+    """Main Tkinter application window for managing X-Plane 12 scenery_packs.ini."""
 
-        self.scenery_file: SceneryFile | None = None
-        self.report: CheckReport = CheckReport()
-        self.undo_stack: list[list[SceneryEntry]] = []
-        self.dirty: bool = False
-        self._iid_to_index: dict[str, int] = {}
-        self._issue_iid_to_entry_index: dict[str, int | None] = {}
+    def __init__(self, rootWindow: tk.Tk, iniPath: Path | None = None) -> None:
+        """Initialize application state, styling, widgets, shortcuts, and load initial INI if valid.
 
-        self.path_var = tk.StringVar(value=str(ini_path or DEFAULT_INI_PATH))
-        self.search_var = tk.StringVar()
-        self.category_var = tk.StringVar(value=CATEGORY_FILTER_ALL)
-        self.severity_var = tk.StringVar(value="All")
-        self.status_var = tk.StringVar(value="Ready.")
+        Parameters:
+            rootWindow: Root Tkinter window instance.
+            iniPath: Optional initial scenery_packs.ini file path (defaults to DEFAULT_INI_PATH).
+        """
+        self.root = rootWindow
+        self.root.title(APP_TITLE)
+        self.root.geometry(DEFAULT_WINDOW_GEOMETRY)
+        self.root.minsize(MIN_WINDOW_WIDTH, MIN_WINDOW_HEIGHT)
+
+        # Core document, validation report, and undo/dirty tracking state.
+        self.sceneryFile: SceneryFile | None = None
+        self.validationReport: CheckReport = CheckReport()
+        self.undoStack: list[list[SceneryEntry]] = []
+        self.savedUndoDepth: int | None = 0  # Undo stack depth matching the last saved disk state
+        self.hasUnsavedChanges: bool = False
+
+        # Mappings between Treeview item IDs and 0-based indices into sceneryFile.entries.
+        self._treeItemToEntryIndex: dict[str, int] = {}
+        self._issueItemToEntryIndex: dict[str, int | None] = {}
+
+        # Reactive Tk variables bound to toolbar inputs and status bar.
+        self.iniPathVar = tk.StringVar(value=str(iniPath or DEFAULT_INI_PATH))
+        self.searchQueryVar = tk.StringVar()
+        self.categoryFilterVar = tk.StringVar(value=CATEGORY_FILTER_ALL)
+        self.severityFilterVar = tk.StringVar(value="All")
+        self.statusTextVar = tk.StringVar(value="Ready.")
 
         self._configure_styles()
         self._build_layout()
         self._bind_shortcuts()
 
-        target = Path(self.path_var.get())
-        if target.exists():
-            self.load_file(target)
+        # Automatically load the initial file if it exists as a regular file.
+        initialTargetPath = Path(self.iniPathVar.get())
+        if initialTargetPath.is_file():
+            self.load_file(initialTargetPath)
+        elif initialTargetPath.is_dir():
+            self._update_status(f"Path is a directory (select scenery_packs.ini): {initialTargetPath}")
 
     def _configure_styles(self) -> None:
-        t = THEME
-        self.root.configure(bg=t["window_bg"])
+        """Configure the ttk theme and widget style options using THEME_PALETTE."""
+        palette = THEME_PALETTE
+        self.root.configure(bg=palette["windowBg"])
 
-        # Style Tk Combobox dropdown popup (not controlled by ttk alone)
-        self.root.option_add("*TCombobox*Listbox.background", t["view_bg"])
-        self.root.option_add("*TCombobox*Listbox.foreground", t["fg"])
-        self.root.option_add("*TCombobox*Listbox.selectBackground", t["accent_dark"])
-        self.root.option_add("*TCombobox*Listbox.selectForeground", t["fg"])
+        # Style Tk Combobox dropdown listbox popup (not controlled by ttk styles alone).
+        self.root.option_add("*TCombobox*Listbox.background", palette["viewBg"])
+        self.root.option_add("*TCombobox*Listbox.foreground", palette["foreground"])
+        self.root.option_add("*TCombobox*Listbox.selectBackground", palette["accentDark"])
+        self.root.option_add("*TCombobox*Listbox.selectForeground", palette["foreground"])
         self.root.option_add("*TCombobox*Listbox.font", "TkDefaultFont")
 
-        style = ttk.Style(self.root)
-        available = style.theme_names()
-        for preferred in ("clam", "alt", "default"):
-            if preferred in available:
-                style.theme_use(preferred)
+        ttkStyle = ttk.Style(self.root)
+        availableThemes = ttkStyle.theme_names()
+        for preferredTheme in ("clam", "alt", "default"):
+            if preferredTheme in availableThemes:
+                ttkStyle.theme_use(preferredTheme)
                 break
 
-        style.configure(
+        # Base fallback styling for all ttk widgets.
+        ttkStyle.configure(
             ".",
-            background=t["window_bg"],
-            foreground=t["fg"],
-            fieldbackground=t["view_bg"],
-            bordercolor=t["border"],
-            darkcolor=t["window_bg"],
-            lightcolor=t["surface_bg"],
-            troughcolor=t["view_bg"],
-            focuscolor=t["accent"],
-            insertcolor=t["fg"],
+            background=palette["windowBg"],
+            foreground=palette["foreground"],
+            fieldbackground=palette["viewBg"],
+            bordercolor=palette["border"],
+            darkcolor=palette["windowBg"],
+            lightcolor=palette["surfaceBg"],
+            troughcolor=palette["viewBg"],
+            focuscolor=palette["accent"],
+            insertcolor=palette["foreground"],
         )
 
-        style.configure("TFrame", background=t["window_bg"])
-        style.configure("TLabel", background=t["window_bg"], foreground=t["fg"])
-        style.configure("Muted.TLabel", background=t["window_bg"], foreground=t["muted_fg"])
-        style.configure("TSeparator", background=t["border"])
-        style.configure("TPanedwindow", background=t["window_bg"])
-        style.configure("Sash", sashthickness=5, gripcount=0, background=t["border"])
+        ttkStyle.configure("TFrame", background=palette["windowBg"])
+        ttkStyle.configure("TLabel", background=palette["windowBg"], foreground=palette["foreground"])
+        ttkStyle.configure(
+            "Muted.TLabel", background=palette["windowBg"], foreground=palette["mutedForeground"]
+        )
+        ttkStyle.configure("TSeparator", background=palette["border"])
+        ttkStyle.configure("TPanedwindow", background=palette["windowBg"])
+        ttkStyle.configure("Sash", sashthickness=5, gripcount=0, background=palette["border"])
 
-        style.configure(
+        # Standard action buttons.
+        ttkStyle.configure(
             "TButton",
-            background=t["surface_bg"],
-            foreground=t["fg"],
-            bordercolor=t["border"],
-            lightcolor=t["surface_bg"],
-            darkcolor=t["window_bg"],
+            background=palette["surfaceBg"],
+            foreground=palette["foreground"],
+            bordercolor=palette["border"],
+            lightcolor=palette["surfaceBg"],
+            darkcolor=palette["windowBg"],
             padding=(8, 4),
         )
-        style.map(
+        ttkStyle.map(
             "TButton",
             background=[
-                ("disabled", t["window_bg"]),
-                ("pressed", t["pressed_bg"]),
-                ("active", t["hover_bg"]),
+                ("disabled", palette["windowBg"]),
+                ("pressed", palette["pressedBg"]),
+                ("active", palette["hoverBg"]),
             ],
-            foreground=[("disabled", t["disabled_fg"])],
-            bordercolor=[("focus", t["accent"]), ("active", t["accent"])],
+            foreground=[("disabled", palette["disabledForeground"])],
+            bordercolor=[("focus", palette["accent"]), ("active", palette["accent"])],
         )
 
-        style.configure(
+        # Highlighted primary Save button.
+        ttkStyle.configure(
             "Save.TButton",
             font=("TkDefaultFont", 9, "bold"),
-            background=t["accent_dark"],
-            foreground=t["fg"],
-            bordercolor=t["accent"],
+            background=palette["accentDark"],
+            foreground=palette["foreground"],
+            bordercolor=palette["accent"],
             padding=(10, 4),
         )
-        style.map(
+        ttkStyle.map(
             "Save.TButton",
             background=[
-                ("disabled", t["window_bg"]),
+                ("disabled", palette["windowBg"]),
                 ("pressed", "#164158"),
                 ("active", "#28769c"),
             ],
-            foreground=[("disabled", t["disabled_fg"])],
-            bordercolor=[("active", t["accent"])],
+            foreground=[("disabled", palette["disabledForeground"])],
+            bordercolor=[("active", palette["accent"])],
         )
 
-        style.configure(
+        # Text input boxes (path and search filter).
+        ttkStyle.configure(
             "TEntry",
-            fieldbackground=t["view_bg"],
-            foreground=t["fg"],
-            insertcolor=t["fg"],
-            bordercolor=t["border"],
-            lightcolor=t["view_bg"],
-            darkcolor=t["view_bg"],
+            fieldbackground=palette["viewBg"],
+            foreground=palette["foreground"],
+            insertcolor=palette["foreground"],
+            bordercolor=palette["border"],
+            lightcolor=palette["viewBg"],
+            darkcolor=palette["viewBg"],
             padding=4,
         )
-        style.map(
+        ttkStyle.map(
             "TEntry",
-            bordercolor=[("focus", t["accent"])],
-            lightcolor=[("focus", t["accent"])],
-            darkcolor=[("focus", t["accent"])],
+            bordercolor=[("focus", palette["accent"])],
+            lightcolor=[("focus", palette["accent"])],
+            darkcolor=[("focus", palette["accent"])],
         )
 
-        style.configure(
+        # Category filter dropdown combobox.
+        ttkStyle.configure(
             "TCombobox",
-            fieldbackground=t["view_bg"],
-            background=t["surface_bg"],
-            foreground=t["fg"],
-            arrowcolor=t["fg"],
-            bordercolor=t["border"],
-            lightcolor=t["surface_bg"],
-            darkcolor=t["window_bg"],
+            fieldbackground=palette["viewBg"],
+            background=palette["surfaceBg"],
+            foreground=palette["foreground"],
+            arrowcolor=palette["foreground"],
+            bordercolor=palette["border"],
+            lightcolor=palette["surfaceBg"],
+            darkcolor=palette["windowBg"],
             padding=3,
         )
-        style.map(
+        ttkStyle.map(
             "TCombobox",
-            fieldbackground=[("readonly", t["view_bg"])],
-            foreground=[("readonly", t["fg"])],
-            background=[("active", t["hover_bg"])],
-            arrowcolor=[("active", t["accent"])],
-            bordercolor=[("focus", t["accent"]), ("active", t["accent"])],
+            fieldbackground=[("readonly", palette["viewBg"])],
+            foreground=[("readonly", palette["foreground"])],
+            background=[("active", palette["hoverBg"])],
+            arrowcolor=[("active", palette["accent"])],
+            bordercolor=[("focus", palette["accent"]), ("active", palette["accent"])],
         )
 
-        style.configure(
+        # Severity filter radio buttons.
+        ttkStyle.configure(
             "TRadiobutton",
-            background=t["window_bg"],
-            foreground=t["fg"],
-            indicatorbackground=t["view_bg"],
-            indicatorcolor=t["view_bg"],
+            background=palette["windowBg"],
+            foreground=palette["foreground"],
+            indicatorbackground=palette["viewBg"],
+            indicatorcolor=palette["viewBg"],
             indicatormargin=4,
         )
-        style.map(
+        ttkStyle.map(
             "TRadiobutton",
-            background=[("active", t["window_bg"])],
-            indicatorcolor=[("selected", t["accent"]), ("pressed", t["accent_dark"])],
+            background=[("active", palette["windowBg"])],
+            indicatorcolor=[("selected", palette["accent"]), ("pressed", palette["accentDark"])],
         )
 
-        style.configure(
+        # Bottom details notebook tabs.
+        ttkStyle.configure(
             "TNotebook",
-            background=t["window_bg"],
-            bordercolor=t["border"],
+            background=palette["windowBg"],
+            bordercolor=palette["border"],
             tabmargins=(2, 4, 2, 0),
         )
-        style.configure(
+        ttkStyle.configure(
             "TNotebook.Tab",
-            background=t["surface_bg"],
-            foreground=t["muted_fg"],
-            bordercolor=t["border"],
+            background=palette["surfaceBg"],
+            foreground=palette["mutedForeground"],
+            bordercolor=palette["border"],
             padding=(12, 5),
         )
-        style.map(
+        ttkStyle.map(
             "TNotebook.Tab",
-            background=[("selected", t["window_bg"]), ("active", t["hover_bg"])],
-            foreground=[("selected", t["fg"]), ("active", t["fg"])],
-            bordercolor=[("selected", t["accent"])],
+            background=[("selected", palette["windowBg"]), ("active", palette["hoverBg"])],
+            foreground=[("selected", palette["foreground"]), ("active", palette["foreground"])],
+            bordercolor=[("selected", palette["accent"])],
         )
 
-        style.configure(
+        # Scrollbars.
+        ttkStyle.configure(
             "TScrollbar",
-            background=t["surface_bg"],
-            troughcolor=t["view_bg"],
-            bordercolor=t["window_bg"],
-            arrowcolor=t["muted_fg"],
-            lightcolor=t["surface_bg"],
-            darkcolor=t["surface_bg"],
+            background=palette["surfaceBg"],
+            troughcolor=palette["viewBg"],
+            bordercolor=palette["windowBg"],
+            arrowcolor=palette["mutedForeground"],
+            lightcolor=palette["surfaceBg"],
+            darkcolor=palette["surfaceBg"],
         )
-        style.map(
+        ttkStyle.map(
             "TScrollbar",
-            background=[("pressed", t["accent_dark"]), ("active", t["hover_bg"])],
-            arrowcolor=[("active", t["fg"])],
+            background=[("pressed", palette["accentDark"]), ("active", palette["hoverBg"])],
+            arrowcolor=[("active", palette["foreground"])],
         )
 
-        style.configure(
+        # Treeview tables and column headings.
+        ttkStyle.configure(
             "Treeview",
-            background=t["view_bg"],
-            fieldbackground=t["view_bg"],
-            foreground=t["fg"],
-            bordercolor=t["border"],
-            lightcolor=t["view_bg"],
-            darkcolor=t["view_bg"],
+            background=palette["viewBg"],
+            fieldbackground=palette["viewBg"],
+            foreground=palette["foreground"],
+            bordercolor=palette["border"],
+            lightcolor=palette["viewBg"],
+            darkcolor=palette["viewBg"],
             rowheight=24,
         )
-        style.map(
+        ttkStyle.map(
             "Treeview",
-            background=[("selected", t["accent_dark"])],
-            foreground=[("selected", t["fg"])],
+            background=[("selected", palette["accentDark"])],
+            foreground=[("selected", palette["foreground"])],
         )
-        style.configure(
+        ttkStyle.configure(
             "Treeview.Heading",
-            background=t["surface_bg"],
-            foreground=t["fg"],
-            bordercolor=t["border"],
-            lightcolor=t["surface_bg"],
-            darkcolor=t["window_bg"],
+            background=palette["surfaceBg"],
+            foreground=palette["foreground"],
+            bordercolor=palette["border"],
+            lightcolor=palette["surfaceBg"],
+            darkcolor=palette["windowBg"],
             font=("TkDefaultFont", 9, "bold"),
             padding=(6, 4),
         )
-        style.map(
+        ttkStyle.map(
             "Treeview.Heading",
-            background=[("active", t["hover_bg"]), ("pressed", t["pressed_bg"])],
+            background=[("active", palette["hoverBg"]), ("pressed", palette["pressedBg"])],
         )
 
     def _build_layout(self) -> None:
-        # Top file bar
-        file_bar = ttk.Frame(self.root, padding=(10, 8, 10, 4))
-        file_bar.pack(fill=tk.X)
+        """Construct the top file bar, action toolbar, scenery list pane, bottom notebook, and status bar."""
+        # --- Top file bar: path input, Browse, Reload, Backup Now, Save ---
+        fileBar = ttk.Frame(self.root, padding=(10, 8, 10, 4))
+        fileBar.pack(fill=tk.X)
 
-        ttk.Label(file_bar, text="scenery_packs.ini:").pack(side=tk.LEFT, padx=(0, 6))
-        path_entry = ttk.Entry(file_bar, textvariable=self.path_var)
-        path_entry.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(0, 6))
-        path_entry.bind("<Return>", lambda _e: self.load_file(Path(self.path_var.get())))
+        ttk.Label(fileBar, text="scenery_packs.ini:").pack(side=tk.LEFT, padx=(0, 6))
+        pathEntry = ttk.Entry(fileBar, textvariable=self.iniPathVar)
+        pathEntry.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(0, 6))
+        pathEntry.bind("<Return>", lambda _event: self._load_from_path_entry())
 
-        ttk.Button(file_bar, text="Browse...", command=self._browse_file).pack(side=tk.LEFT, padx=2)
-        ttk.Button(file_bar, text="Reload", command=self._reload).pack(side=tk.LEFT, padx=2)
-        ttk.Button(file_bar, text="Backup Now", command=self._backup_now).pack(side=tk.LEFT, padx=2)
-        self.save_btn = ttk.Button(
-            file_bar, text="Save", style="Save.TButton", command=self._save
+        ttk.Button(fileBar, text="Browse...", command=self._browse_file).pack(side=tk.LEFT, padx=2)
+        ttk.Button(fileBar, text="Reload", command=self._reload).pack(side=tk.LEFT, padx=2)
+        ttk.Button(fileBar, text="Backup Now", command=self._backup_now).pack(side=tk.LEFT, padx=2)
+        self.saveButton = ttk.Button(
+            fileBar, text="Save", style="Save.TButton", command=self._save
         )
-        self.save_btn.pack(side=tk.LEFT, padx=(6, 0))
+        self.saveButton.pack(side=tk.LEFT, padx=(6, 0))
 
-        # Action & filter toolbar
-        tool_bar = ttk.Frame(self.root, padding=(10, 4, 10, 6))
-        tool_bar.pack(fill=tk.X)
+        # --- Action & filter toolbar: Search, Category Filter, Enable/Disable, Reorder, Auto-Sort, Undo ---
+        actionToolbar = ttk.Frame(self.root, padding=(10, 4, 10, 6))
+        actionToolbar.pack(fill=tk.X)
 
-        ttk.Label(tool_bar, text="Search:").pack(side=tk.LEFT, padx=(0, 4))
-        search_entry = ttk.Entry(tool_bar, textvariable=self.search_var, width=22)
-        search_entry.pack(side=tk.LEFT, padx=(0, 8))
-        self.search_var.trace_add("write", lambda *_: self._refresh_tree())
+        ttk.Label(actionToolbar, text="Search:").pack(side=tk.LEFT, padx=(0, 4))
+        searchEntry = ttk.Entry(actionToolbar, textvariable=self.searchQueryVar, width=22)
+        searchEntry.pack(side=tk.LEFT, padx=(0, 8))
+        self.searchQueryVar.trace_add("write", lambda *_: self._refresh_tree())
 
-        filter_values = [
+        # Filter dropdown options combining meta-filters with every Category enum label.
+        categoryFilterValues = [
             CATEGORY_FILTER_ALL,
             CATEGORY_FILTER_ISSUES,
             CATEGORY_FILTER_SIMHEAVEN_GROUP,
-            *[c.label for c in Category],
+            *[categoryOption.label for categoryOption in Category],
         ]
-        ttk.Label(tool_bar, text="Filter:").pack(side=tk.LEFT, padx=(0, 4))
-        cat_combo = ttk.Combobox(
-            tool_bar, textvariable=self.category_var, values=filter_values, state="readonly", width=20
+        ttk.Label(actionToolbar, text="Filter:").pack(side=tk.LEFT, padx=(0, 4))
+        categoryCombo = ttk.Combobox(
+            actionToolbar,
+            textvariable=self.categoryFilterVar,
+            values=categoryFilterValues,
+            state="readonly",
+            width=20,
         )
-        cat_combo.pack(side=tk.LEFT, padx=(0, 10))
-        cat_combo.bind("<<ComboboxSelected>>", lambda _e: self._refresh_tree())
+        categoryCombo.pack(side=tk.LEFT, padx=(0, 10))
+        categoryCombo.bind("<<ComboboxSelected>>", lambda _event: self._refresh_tree())
 
-        ttk.Separator(tool_bar, orient=tk.VERTICAL).pack(side=tk.LEFT, fill=tk.Y, padx=6)
+        ttk.Separator(actionToolbar, orient=tk.VERTICAL).pack(side=tk.LEFT, fill=tk.Y, padx=6)
 
-        ttk.Button(tool_bar, text="Enable", command=lambda: self._set_selected_enabled(True)).pack(
+        ttk.Button(
+            actionToolbar, text="Enable", command=lambda: self._set_selected_enabled(True)
+        ).pack(side=tk.LEFT, padx=2)
+        ttk.Button(
+            actionToolbar, text="Disable", command=lambda: self._set_selected_enabled(False)
+        ).pack(side=tk.LEFT, padx=2)
+        ttk.Button(
+            actionToolbar, text="▲ Up", width=6, command=lambda: self._move_selected(-1)
+        ).pack(side=tk.LEFT, padx=(8, 2))
+        ttk.Button(
+            actionToolbar, text="▼ Down", width=7, command=lambda: self._move_selected(1)
+        ).pack(side=tk.LEFT, padx=2)
+        ttk.Button(
+            actionToolbar,
+            text="Top",
+            width=5,
+            command=lambda: self._move_selected_edge(moveToTop=True),
+        ).pack(side=tk.LEFT, padx=2)
+        ttk.Button(
+            actionToolbar,
+            text="Bottom",
+            width=7,
+            command=lambda: self._move_selected_edge(moveToTop=False),
+        ).pack(side=tk.LEFT, padx=2)
+
+        ttk.Separator(actionToolbar, orient=tk.VERTICAL).pack(side=tk.LEFT, fill=tk.Y, padx=6)
+        ttk.Button(actionToolbar, text="Auto-Sort", command=self._auto_sort).pack(
             side=tk.LEFT, padx=2
         )
-        ttk.Button(tool_bar, text="Disable", command=lambda: self._set_selected_enabled(False)).pack(
-            side=tk.LEFT, padx=2
+        self.undoButton = ttk.Button(
+            actionToolbar, text="Undo", command=self._undo, state=tk.DISABLED
         )
-        ttk.Button(tool_bar, text="▲ Up", width=6, command=lambda: self._move_selected(-1)).pack(
-            side=tk.LEFT, padx=(8, 2)
+        self.undoButton.pack(side=tk.LEFT, padx=2)
+
+        # --- Resizable vertical split: scenery list on top, validation/unlisted tabs on bottom ---
+        panedContainer = ttk.PanedWindow(self.root, orient=tk.VERTICAL)
+        panedContainer.pack(fill=tk.BOTH, expand=True, padx=10, pady=(0, 6))
+
+        # Top pane: ordered scenery entries table.
+        entriesFrame = ttk.Frame(panedContainer)
+        panedContainer.add(entriesFrame, weight=3)
+
+        # Column options: position #, enabled status, category, pack name, disk state, check notes.
+        entryColumns = ("position", "status", "category", "name", "disk", "issues")
+        self.entriesTree = ttk.Treeview(
+            entriesFrame, columns=entryColumns, show="headings", selectmode="extended"
         )
-        ttk.Button(tool_bar, text="▼ Down", width=7, command=lambda: self._move_selected(1)).pack(
-            side=tk.LEFT, padx=2
-        )
-        ttk.Button(tool_bar, text="Top", width=5, command=lambda: self._move_selected_edge(top=True)).pack(
-            side=tk.LEFT, padx=2
-        )
-        ttk.Button(tool_bar, text="Bottom", width=7, command=lambda: self._move_selected_edge(top=False)).pack(
-            side=tk.LEFT, padx=2
-        )
+        self.entriesTree.heading("position", text="#", anchor=tk.E)
+        self.entriesTree.heading("status", text="Status", anchor=tk.CENTER)
+        self.entriesTree.heading("category", text="Category", anchor=tk.W)
+        self.entriesTree.heading("name", text="Scenery Pack", anchor=tk.W)
+        self.entriesTree.heading("disk", text="Disk", anchor=tk.W)
+        self.entriesTree.heading("issues", text="Check Notes", anchor=tk.W)
 
-        ttk.Separator(tool_bar, orient=tk.VERTICAL).pack(side=tk.LEFT, fill=tk.Y, padx=6)
-        ttk.Button(tool_bar, text="Auto-Sort", command=self._auto_sort).pack(side=tk.LEFT, padx=2)
-        self.undo_btn = ttk.Button(tool_bar, text="Undo", command=self._undo, state=tk.DISABLED)
-        self.undo_btn.pack(side=tk.LEFT, padx=2)
+        self.entriesTree.column("position", width=48, minwidth=40, stretch=False, anchor=tk.E)
+        self.entriesTree.column("status", width=80, minwidth=68, stretch=False, anchor=tk.CENTER)
+        self.entriesTree.column("category", width=138, minwidth=110, stretch=False, anchor=tk.W)
+        self.entriesTree.column("name", width=420, minwidth=220, stretch=True, anchor=tk.W)
+        self.entriesTree.column("disk", width=132, minwidth=95, stretch=False, anchor=tk.W)
+        self.entriesTree.column("issues", width=290, minwidth=150, stretch=True, anchor=tk.W)
 
-        # Vertical PanedWindow: scenery list on top, checks/unlisted on bottom
-        paned = ttk.PanedWindow(self.root, orient=tk.VERTICAL)
-        paned.pack(fill=tk.BOTH, expand=True, padx=10, pady=(0, 6))
-
-        # --- Top pane: scenery entries ---
-        list_frame = ttk.Frame(paned)
-        paned.add(list_frame, weight=3)
-
-        columns = ("pos", "status", "category", "name", "disk", "issues")
-        self.tree = ttk.Treeview(
-            list_frame, columns=columns, show="headings", selectmode="extended"
-        )
-        self.tree.heading("pos", text="#", anchor=tk.E)
-        self.tree.heading("status", text="Status", anchor=tk.CENTER)
-        self.tree.heading("category", text="Category", anchor=tk.W)
-        self.tree.heading("name", text="Scenery Pack", anchor=tk.W)
-        self.tree.heading("disk", text="Disk", anchor=tk.W)
-        self.tree.heading("issues", text="Check Notes", anchor=tk.W)
-
-        self.tree.column("pos", width=48, minwidth=40, stretch=False, anchor=tk.E)
-        self.tree.column("status", width=80, minwidth=68, stretch=False, anchor=tk.CENTER)
-        self.tree.column("category", width=138, minwidth=110, stretch=False, anchor=tk.W)
-        self.tree.column("name", width=420, minwidth=220, stretch=True, anchor=tk.W)
-        self.tree.column("disk", width=132, minwidth=95, stretch=False, anchor=tk.W)
-        self.tree.column("issues", width=290, minwidth=150, stretch=True, anchor=tk.W)
-
-        self.tree.tag_configure(
+        # Row tag color styles for disabled packs, severity highlights, and *GLOBAL_AIRPORTS*.
+        self.entriesTree.tag_configure(
             "disabled",
-            foreground=THEME["disabled_fg"],
-            background=THEME["disabled_row_bg"],
+            foreground=THEME_PALETTE["disabledForeground"],
+            background=THEME_PALETTE["disabledRowBg"],
         )
-        self.tree.tag_configure("error", foreground=THEME["error_fg"], background=THEME["error_bg"])
-        self.tree.tag_configure(
-            "warning", foreground=THEME["warning_fg"], background=THEME["warning_bg"]
+        self.entriesTree.tag_configure(
+            "error",
+            foreground=THEME_PALETTE["errorForeground"],
+            background=THEME_PALETTE["errorBg"],
         )
-        self.tree.tag_configure("info", foreground=THEME["info_fg"], background=THEME["info_bg"])
-        self.tree.tag_configure(
-            "global_airports",
-            foreground=THEME["fg"],
-            background=THEME["global_bg"],
+        self.entriesTree.tag_configure(
+            "warning",
+            foreground=THEME_PALETTE["warningForeground"],
+            background=THEME_PALETTE["warningBg"],
+        )
+        self.entriesTree.tag_configure(
+            "info",
+            foreground=THEME_PALETTE["infoForeground"],
+            background=THEME_PALETTE["infoBg"],
+        )
+        self.entriesTree.tag_configure(
+            "globalAirports",
+            foreground=THEME_PALETTE["foreground"],
+            background=THEME_PALETTE["globalAirportsBg"],
             font=("TkDefaultFont", 9, "bold"),
         )
 
-        yscroll = ttk.Scrollbar(list_frame, orient=tk.VERTICAL, command=self.tree.yview)
-        xscroll = ttk.Scrollbar(list_frame, orient=tk.HORIZONTAL, command=self.tree.xview)
-        self.tree.configure(yscrollcommand=yscroll.set, xscrollcommand=xscroll.set)
+        entriesYScrollbar = ttk.Scrollbar(
+            entriesFrame, orient=tk.VERTICAL, command=self.entriesTree.yview
+        )
+        entriesXScrollbar = ttk.Scrollbar(
+            entriesFrame, orient=tk.HORIZONTAL, command=self.entriesTree.xview
+        )
+        self.entriesTree.configure(
+            yscrollcommand=entriesYScrollbar.set, xscrollcommand=entriesXScrollbar.set
+        )
 
-        self.tree.grid(row=0, column=0, sticky="nsew")
-        yscroll.grid(row=0, column=1, sticky="ns")
-        xscroll.grid(row=1, column=0, sticky="ew")
-        list_frame.rowconfigure(0, weight=1)
-        list_frame.columnconfigure(0, weight=1)
+        self.entriesTree.grid(row=0, column=0, sticky="nsew")
+        entriesYScrollbar.grid(row=0, column=1, sticky="ns")
+        entriesXScrollbar.grid(row=1, column=0, sticky="ew")
+        entriesFrame.rowconfigure(0, weight=1)
+        entriesFrame.columnconfigure(0, weight=1)
 
-        self.tree.bind("<Double-1>", self._on_double_click)
+        self.entriesTree.bind("<Double-1>", self._on_double_click)
 
-        # --- Bottom pane: notebook ---
-        self.notebook = ttk.Notebook(paned)
-        paned.add(self.notebook, weight=2)
+        # --- Bottom pane: tabbed Validation Issues & Unlisted Folders panels ---
+        self.detailsNotebook = ttk.Notebook(panedContainer)
+        panedContainer.add(self.detailsNotebook, weight=2)
 
-        # Tab 1: Validation Issues
-        issues_tab = ttk.Frame(self.notebook, padding=4)
-        self.notebook.add(issues_tab, text="Issues (0)")
+        # Tab 1: Validation Issues.
+        issuesTab = ttk.Frame(self.detailsNotebook, padding=4)
+        self.detailsNotebook.add(issuesTab, text="Issues (0)")
 
-        sev_bar = ttk.Frame(issues_tab)
-        sev_bar.pack(fill=tk.X, pady=(0, 4))
-        ttk.Label(sev_bar, text="Severity:").pack(side=tk.LEFT, padx=(0, 6))
-        for sev_label in ("All", "Error", "Warning", "Info"):
+        severityBar = ttk.Frame(issuesTab)
+        severityBar.pack(fill=tk.X, pady=(0, 4))
+        ttk.Label(severityBar, text="Severity:").pack(side=tk.LEFT, padx=(0, 6))
+        for severityLabel in SEVERITY_FILTER_OPTIONS:
             ttk.Radiobutton(
-                sev_bar,
-                text=sev_label,
-                value=sev_label,
-                variable=self.severity_var,
+                severityBar,
+                text=severityLabel,
+                value=severityLabel,
+                variable=self.severityFilterVar,
                 command=self._refresh_issues,
             ).pack(side=tk.LEFT, padx=4)
         ttk.Label(
-            sev_bar,
+            severityBar,
             text="(Click an issue to jump to the pack)",
             style="Muted.TLabel",
         ).pack(side=tk.RIGHT, padx=4)
 
-        issue_cols = ("severity", "line", "pack", "message")
-        self.issues_tree = ttk.Treeview(
-            issues_tab, columns=issue_cols, show="headings", selectmode="browse"
+        issueColumns = ("severity", "line", "pack", "message")
+        self.issuesTree = ttk.Treeview(
+            issuesTab, columns=issueColumns, show="headings", selectmode="browse"
         )
-        self.issues_tree.heading("severity", text="Severity", anchor=tk.CENTER)
-        self.issues_tree.heading("line", text="#", anchor=tk.E)
-        self.issues_tree.heading("pack", text="Pack", anchor=tk.W)
-        self.issues_tree.heading("message", text="Details", anchor=tk.W)
+        self.issuesTree.heading("severity", text="Severity", anchor=tk.CENTER)
+        self.issuesTree.heading("line", text="#", anchor=tk.E)
+        self.issuesTree.heading("pack", text="Pack", anchor=tk.W)
+        self.issuesTree.heading("message", text="Details", anchor=tk.W)
 
-        self.issues_tree.column("severity", width=80, stretch=False, anchor=tk.CENTER)
-        self.issues_tree.column("line", width=48, stretch=False, anchor=tk.E)
-        self.issues_tree.column("pack", width=290, stretch=False, anchor=tk.W)
-        self.issues_tree.column("message", width=660, stretch=True, anchor=tk.W)
+        self.issuesTree.column("severity", width=80, stretch=False, anchor=tk.CENTER)
+        self.issuesTree.column("line", width=56, stretch=False, anchor=tk.E)
+        self.issuesTree.column("pack", width=290, stretch=False, anchor=tk.W)
+        self.issuesTree.column("message", width=660, stretch=True, anchor=tk.W)
 
-        self.issues_tree.tag_configure(
-            "error", foreground=THEME["error_fg"], background=THEME["error_bg"]
+        self.issuesTree.tag_configure(
+            "error",
+            foreground=THEME_PALETTE["errorForeground"],
+            background=THEME_PALETTE["errorBg"],
         )
-        self.issues_tree.tag_configure(
-            "warning", foreground=THEME["warning_fg"], background=THEME["warning_bg"]
+        self.issuesTree.tag_configure(
+            "warning",
+            foreground=THEME_PALETTE["warningForeground"],
+            background=THEME_PALETTE["warningBg"],
         )
-        self.issues_tree.tag_configure(
-            "info", foreground=THEME["info_fg"], background=THEME["info_bg"]
+        self.issuesTree.tag_configure(
+            "info",
+            foreground=THEME_PALETTE["infoForeground"],
+            background=THEME_PALETTE["infoBg"],
         )
 
-        iyscroll = ttk.Scrollbar(issues_tab, orient=tk.VERTICAL, command=self.issues_tree.yview)
-        self.issues_tree.configure(yscrollcommand=iyscroll.set)
-        self.issues_tree.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
-        iyscroll.pack(side=tk.RIGHT, fill=tk.Y)
-        self.issues_tree.bind("<<TreeviewSelect>>", self._on_issue_select)
+        issuesYScrollbar = ttk.Scrollbar(
+            issuesTab, orient=tk.VERTICAL, command=self.issuesTree.yview
+        )
+        self.issuesTree.configure(yscrollcommand=issuesYScrollbar.set)
+        self.issuesTree.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+        issuesYScrollbar.pack(side=tk.RIGHT, fill=tk.Y)
+        self.issuesTree.bind("<<TreeviewSelect>>", self._on_issue_select)
 
-        # Tab 2: Unlisted Folders
-        unlisted_tab = ttk.Frame(self.notebook, padding=4)
-        self.notebook.add(unlisted_tab, text="Unlisted Folders (0)")
+        # Tab 2: Unlisted Folders present in Custom Scenery/ but absent from scenery_packs.ini.
+        unlistedTab = ttk.Frame(self.detailsNotebook, padding=4)
+        self.detailsNotebook.add(unlistedTab, text="Unlisted Folders (0)")
 
-        ul_bar = ttk.Frame(unlisted_tab)
-        ul_bar.pack(fill=tk.X, pady=(0, 4))
+        unlistedToolbar = ttk.Frame(unlistedTab)
+        unlistedToolbar.pack(fill=tk.X, pady=(0, 4))
         ttk.Label(
-            ul_bar, text="Folders/symlinks in Custom Scenery not currently in scenery_packs.ini:"
+            unlistedToolbar,
+            text="Folders/symlinks in Custom Scenery not currently in scenery_packs.ini:",
         ).pack(side=tk.LEFT)
         ttk.Button(
-            ul_bar, text="Add Selected to INI", command=self._add_selected_unlisted
+            unlistedToolbar,
+            text="Add Selected to INI",
+            command=lambda: self._add_selected_unlisted(enabled=True),
         ).pack(side=tk.RIGHT, padx=2)
         ttk.Button(
-            ul_bar, text="Add Selected (Disabled)", command=lambda: self._add_selected_unlisted(enabled=False)
+            unlistedToolbar,
+            text="Add Selected (Disabled)",
+            command=lambda: self._add_selected_unlisted(enabled=False),
         ).pack(side=tk.RIGHT, padx=2)
 
-        ul_cols = ("folder", "category")
-        self.unlisted_tree = ttk.Treeview(
-            unlisted_tab, columns=ul_cols, show="headings", selectmode="extended"
+        unlistedColumns = ("folder", "category")
+        self.unlistedTree = ttk.Treeview(
+            unlistedTab, columns=unlistedColumns, show="headings", selectmode="extended"
         )
-        self.unlisted_tree.heading("folder", text="Folder / Symlink Name", anchor=tk.W)
-        self.unlisted_tree.heading("category", text="Detected Category", anchor=tk.W)
-        self.unlisted_tree.column("folder", width=500, stretch=True, anchor=tk.W)
-        self.unlisted_tree.column("category", width=200, stretch=False, anchor=tk.W)
+        self.unlistedTree.heading("folder", text="Folder / Symlink Name", anchor=tk.W)
+        self.unlistedTree.heading("category", text="Detected Category", anchor=tk.W)
+        self.unlistedTree.column("folder", width=500, stretch=True, anchor=tk.W)
+        self.unlistedTree.column("category", width=200, stretch=False, anchor=tk.W)
 
-        uyscroll = ttk.Scrollbar(unlisted_tab, orient=tk.VERTICAL, command=self.unlisted_tree.yview)
-        self.unlisted_tree.configure(yscrollcommand=uyscroll.set)
-        self.unlisted_tree.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
-        uyscroll.pack(side=tk.RIGHT, fill=tk.Y)
+        unlistedYScrollbar = ttk.Scrollbar(
+            unlistedTab, orient=tk.VERTICAL, command=self.unlistedTree.yview
+        )
+        self.unlistedTree.configure(yscrollcommand=unlistedYScrollbar.set)
+        self.unlistedTree.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+        unlistedYScrollbar.pack(side=tk.RIGHT, fill=tk.Y)
 
-        # Status bar
-        status_bar = ttk.Frame(self.root, padding=(10, 4, 10, 6))
-        status_bar.pack(fill=tk.X)
-        ttk.Label(status_bar, textvariable=self.status_var).pack(side=tk.LEFT)
+        # --- Bottom status bar ---
+        statusBar = ttk.Frame(self.root, padding=(10, 4, 10, 6))
+        statusBar.pack(fill=tk.X)
+        ttk.Label(statusBar, textvariable=self.statusTextVar).pack(side=tk.LEFT)
 
     def _bind_shortcuts(self) -> None:
-        self.root.bind("<Control-s>", lambda _e: self._save())
-        self.root.bind("<Control-z>", lambda _e: self._undo())
-        self.root.bind("<Control-r>", lambda _e: self._reload())
-        self.tree.bind("<space>", lambda _e: self._toggle_selected())
-        self.tree.bind("<Alt-Up>", lambda _e: self._move_selected(-1))
-        self.tree.bind("<Alt-Down>", lambda _e: self._move_selected(1))
+        """Register keyboard shortcuts and window close confirmation handler.
+
+        Shortcuts:
+            Ctrl+S: Save scenery_packs.ini (with automatic dated backup)
+            Ctrl+Z: Undo the most recent editing action
+            Ctrl+R: Reload scenery_packs.ini from disk
+            Space (in scenery list): Toggle enabled/disabled state for selected rows
+            Alt+Up / Alt+Down (in scenery list): Move selected rows up or down one slot
+        """
+        self.root.bind("<Control-s>", lambda _event: self._save())
+        self.root.bind("<Control-z>", lambda _event: self._undo())
+        self.root.bind("<Control-r>", lambda _event: self._reload())
+        self.entriesTree.bind("<space>", lambda _event: self._toggle_selected())
+        self.entriesTree.bind("<Alt-Up>", lambda _event: self._move_selected(-1))
+        self.entriesTree.bind("<Alt-Down>", lambda _event: self._move_selected(1))
         self.root.protocol("WM_DELETE_WINDOW", self._on_close)
 
-    # --- File operations ---
+    # -----------------------------------------------------------------------
+    # File operations
+    # -----------------------------------------------------------------------
+
+    def _load_from_path_entry(self) -> None:
+        """Load the path typed into the top path box after confirming unsaved changes."""
+        rawPathText = self.iniPathVar.get().strip()
+        if not rawPathText:
+            messagebox.showwarning("Empty Path", "Please enter or browse to a scenery_packs.ini file.")
+            return
+        if not self._confirm_discard_if_dirty():
+            return
+        self.load_file(Path(rawPathText))
 
     def _browse_file(self) -> None:
-        initial = Path(self.path_var.get())
-        chosen = filedialog.askopenfilename(
+        """Open a file chooser dialog to pick a scenery_packs.ini file."""
+        currentPath = Path(self.iniPathVar.get().strip() or str(DEFAULT_INI_PATH))
+        initialDir = currentPath.parent if currentPath.parent.exists() else Path.home()
+        selectedFilePath = filedialog.askopenfilename(
             title="Select X-Plane scenery_packs.ini",
-            initialdir=str(initial.parent if initial.parent.exists() else Path.home()),
+            initialdir=str(initialDir),
             filetypes=[("INI files", "*.ini"), ("All files", "*.*")],
         )
-        if not chosen:
+        if not selectedFilePath:
             return
         if not self._confirm_discard_if_dirty():
             return
-        self.path_var.set(chosen)
-        self.load_file(Path(chosen))
+        self.iniPathVar.set(selectedFilePath)
+        self.load_file(Path(selectedFilePath))
 
     def _reload(self) -> None:
-        if not self._confirm_discard_if_dirty():
-            return
-        self.load_file(Path(self.path_var.get()))
+        """Reload the currently selected scenery_packs.ini from disk after discard confirmation."""
+        self._load_from_path_entry()
 
-    def load_file(self, path: Path) -> None:
-        if not path.exists():
-            messagebox.showerror("File Not Found", f"Could not find:\n{path}")
+    def load_file(self, targetPath: Path) -> None:
+        """Load and validate a scenery_packs.ini file, resetting undo and dirty state.
+
+        Displays friendly error dialogs for missing files, directories, permission
+        errors, or oversized files without crashing the UI.
+        """
+        if not targetPath.exists():
+            messagebox.showerror("File Not Found", f"Could not find:\n{targetPath}")
             return
+        if targetPath.is_dir():
+            messagebox.showerror(
+                "Invalid Selection",
+                f"Expected a scenery_packs.ini file, but selected a directory:\n{targetPath}",
+            )
+            return
+
         try:
-            self.scenery_file = load_scenery_file(path)
-        except OSError as exc:
-            messagebox.showerror("Load Error", f"Failed to read {path}:\n{exc}")
+            loadedFile = load_scenery_file(targetPath)
+        except (OSError, ValueError) as error:
+            messagebox.showerror("Load Error", f"Failed to read {targetPath}:\n{error}")
             return
 
-        self.path_var.set(str(path))
-        self.undo_stack.clear()
-        self.dirty = False
+        self.sceneryFile = loadedFile
+        self.iniPathVar.set(str(targetPath))
+        self.undoStack.clear()
+        self.savedUndoDepth = 0
+        self.hasUnsavedChanges = False
+        self.undoButton.configure(state=tk.DISABLED)
         self._run_checks_and_refresh()
 
+        # Alert the user immediately when severe file-format corruption is detected.
+        if loadedFile.hasNullBytes:
+            messagebox.showwarning(
+                "Possible Corrupt or Binary File",
+                "This file contains NUL bytes and may be binary or corrupted.\n"
+                "Review the Issues tab carefully before saving.",
+            )
+
     def _backup_now(self) -> None:
-        if not self.scenery_file or not self.scenery_file.path.exists():
+        """Create an immediate dated backup of the currently loaded scenery_packs.ini."""
+        if not self.sceneryFile or not self.sceneryFile.path.is_file():
             messagebox.showwarning("No File", "No scenery_packs.ini file is loaded.")
             return
         try:
-            bak = backup_scenery_file(self.scenery_file.path)
-        except OSError as exc:
-            messagebox.showerror("Backup Error", f"Failed to create backup:\n{exc}")
+            backupPath = backup_scenery_file(self.sceneryFile.path)
+        except OSError as error:
+            messagebox.showerror("Backup Error", f"Failed to create backup:\n{error}")
             return
-        messagebox.showinfo("Backup Created", f"Backup saved to:\n{bak}")
-        self._update_status(f"Backed up to {bak.name}")
+        messagebox.showinfo("Backup Created", f"Backup saved to:\n{backupPath}")
+        self._update_status(f"Backed up to {backupPath.name}")
 
     def _save(self) -> None:
-        if not self.scenery_file:
+        """Atomically save the current scenery_packs.ini with an automatic dated backup.
+
+        If the loaded file contained malformed lines or NUL bytes, prompts for
+        confirmation before rewriting the file into clean X-Plane format.
+        """
+        if not self.sceneryFile:
             return
+
+        if self.sceneryFile.hasNullBytes or self.sceneryFile.malformedLines:
+            malformedCount = len(self.sceneryFile.malformedLines)
+            proceedWithSave = messagebox.askyesno(
+                "Clean Up Malformed File on Save",
+                f"This file had file-format issues ({malformedCount} unrecognized/malformed line(s)"
+                + (", plus NUL bytes" if self.sceneryFile.hasNullBytes else "")
+                + ").\n\nSaving will create a dated backup first and write a clean "
+                "scenery_packs.ini containing only the valid entries shown above.\n\n"
+                "Continue and save?",
+            )
+            if not proceedWithSave:
+                return
+
         try:
-            bak = save_scenery_file(self.scenery_file, create_backup=True)
-        except OSError as exc:
-            messagebox.showerror("Save Error", f"Failed to save {self.scenery_file.path}:\n{exc}")
+            backupPath = save_scenery_file(self.sceneryFile, createBackup=True)
+        except OSError as error:
+            messagebox.showerror(
+                "Save Error", f"Failed to save {self.sceneryFile.path}:\n{error}"
+            )
             return
-        self.dirty = False
+
+        # After a clean rewrite, clear load-time anomaly flags so validation reflects disk state.
+        self.sceneryFile.isHeaderValid = True
+        self.sceneryFile.malformedLines.clear()
+        self.sceneryFile.hasEncodingErrors = False
+        self.sceneryFile.hasNullBytes = False
+        self.sceneryFile.hasUtf8Bom = False
+
+        self.savedUndoDepth = len(self.undoStack)
+        self.hasUnsavedChanges = False
         self._run_checks_and_refresh()
-        msg = f"Saved {self.scenery_file.path.name}"
-        if bak:
-            msg += f" (backup: {bak.name})"
-        self._update_status(msg)
-        messagebox.showinfo("Saved", msg)
+
+        statusMessage = f"Saved {self.sceneryFile.path.name}"
+        if backupPath:
+            statusMessage += f" (backup: {backupPath.name})"
+        self._update_status(statusMessage)
+        messagebox.showinfo("Saved", statusMessage)
 
     def _confirm_discard_if_dirty(self) -> bool:
-        if not self.dirty:
+        """Prompt the user before discarding unsaved edits; returns True if safe to proceed."""
+        if not self.hasUnsavedChanges:
             return True
         return messagebox.askyesno(
             "Unsaved Changes",
@@ -568,317 +741,408 @@ class SceneryManagerApp:
         )
 
     def _on_close(self) -> None:
+        """Handle window close requests, prompting if unsaved changes are pending."""
         if self._confirm_discard_if_dirty():
             self.root.destroy()
 
-    # --- Editing operations ---
+    # -----------------------------------------------------------------------
+    # Editing operations
+    # -----------------------------------------------------------------------
 
     def _push_undo(self) -> None:
-        if not self.scenery_file:
+        """Record a deep copy of current scenery entries onto the undo stack and mark dirty."""
+        if not self.sceneryFile:
             return
-        self.undo_stack.append(copy.deepcopy(self.scenery_file.entries))
-        if len(self.undo_stack) > 50:
-            self.undo_stack.pop(0)
-        self.dirty = True
-        self.undo_btn.configure(state=tk.NORMAL)
+
+        # If a new edit branches off from below the previously saved depth, savedUndoDepth is invalidated.
+        if self.savedUndoDepth is not None and len(self.undoStack) < self.savedUndoDepth:
+            self.savedUndoDepth = None
+
+        self.undoStack.append(copy.deepcopy(self.sceneryFile.entries))
+        if len(self.undoStack) > MAX_UNDO_HISTORY:
+            self.undoStack.pop(0)
+            if self.savedUndoDepth is not None:
+                self.savedUndoDepth = (
+                    self.savedUndoDepth - 1 if self.savedUndoDepth > 0 else None
+                )
+
+        self.hasUnsavedChanges = True
+        self.undoButton.configure(state=tk.NORMAL)
 
     def _undo(self) -> None:
-        if not self.scenery_file or not self.undo_stack:
+        """Restore the previous scenery list snapshot from the undo stack."""
+        if not self.sceneryFile or not self.undoStack:
             return
-        self.scenery_file.entries = self.undo_stack.pop()
-        self.dirty = bool(self.undo_stack)
-        if not self.undo_stack:
-            self.undo_btn.configure(state=tk.DISABLED)
+        self.sceneryFile.entries = self.undoStack.pop()
+        self.hasUnsavedChanges = self.savedUndoDepth != len(self.undoStack)
+        if not self.undoStack:
+            self.undoButton.configure(state=tk.DISABLED)
         self._run_checks_and_refresh()
         self._update_status("Undid last change.")
 
     def _selected_entry_indices(self) -> list[int]:
-        indices = [
-            self._iid_to_index[iid]
-            for iid in self.tree.selection()
-            if iid in self._iid_to_index
+        """Return sorted 0-based SceneryFile.entries indices for the currently selected rows."""
+        selectedIndices = [
+            self._treeItemToEntryIndex[itemId]
+            for itemId in self.entriesTree.selection()
+            if itemId in self._treeItemToEntryIndex
         ]
-        return sorted(indices)
+        return sorted(selectedIndices)
 
-    def _reselect_indices(self, target_indices: set[int]) -> None:
-        iids = [iid for iid, idx in self._iid_to_index.items() if idx in target_indices]
-        if iids:
-            self.tree.selection_set(iids)
-            self.tree.see(iids[0])
+    def _reselect_indices(self, targetIndices: set[int]) -> None:
+        """Re-apply Treeview selection and scroll to the first matching row for targetIndices."""
+        matchingItemIds = [
+            itemId
+            for itemId, entryIndex in self._treeItemToEntryIndex.items()
+            if entryIndex in targetIndices
+        ]
+        if matchingItemIds:
+            self.entriesTree.selection_set(matchingItemIds)
+            self.entriesTree.see(matchingItemIds[0])
 
     def _on_double_click(self, event: tk.Event) -> None:
-        region = self.tree.identify_region(event.x, event.y)
-        if region != "cell":
+        """Toggle enable/disable when double-clicking a data cell in the scenery list."""
+        clickedRegion = self.entriesTree.identify_region(event.x, event.y)
+        if clickedRegion != "cell":
             return
         self._toggle_selected()
 
     def _toggle_selected(self) -> None:
-        if not self.scenery_file:
+        """Invert the enabled/disabled state of all currently selected scenery entries."""
+        if not self.sceneryFile:
             return
-        indices = self._selected_entry_indices()
-        if not indices:
+        selectedIndices = self._selected_entry_indices()
+        if not selectedIndices:
             return
         self._push_undo()
-        for idx in indices:
-            self.scenery_file.entries[idx].enabled = not self.scenery_file.entries[idx].enabled
-        self._run_checks_and_refresh(reselect=set(indices))
+        for entryIndex in selectedIndices:
+            entry = self.sceneryFile.entries[entryIndex]
+            entry.enabled = not entry.enabled
+        self._run_checks_and_refresh(reselectIndices=set(selectedIndices))
 
     def _set_selected_enabled(self, enabled: bool) -> None:
-        if not self.scenery_file:
+        """Set all selected scenery entries to enabled (True) or disabled (False)."""
+        if not self.sceneryFile:
             return
-        indices = self._selected_entry_indices()
-        if not indices:
+        selectedIndices = self._selected_entry_indices()
+        if not selectedIndices:
             return
-        if all(self.scenery_file.entries[i].enabled == enabled for i in indices):
-            return
-        self._push_undo()
-        for idx in indices:
-            self.scenery_file.entries[idx].enabled = enabled
-        self._run_checks_and_refresh(reselect=set(indices))
-
-    def _move_selected(self, delta: int) -> None:
-        if not self.scenery_file:
-            return
-        indices = self._selected_entry_indices()
-        if not indices:
-            return
-        entries = self.scenery_file.entries
-        new_selected = set(indices)
-
-        if delta < 0:
-            if indices[0] == 0:
-                return
-            self._push_undo()
-            for idx in indices:
-                entries[idx - 1], entries[idx] = entries[idx], entries[idx - 1]
-            new_selected = {i - 1 for i in indices}
-        else:
-            if indices[-1] >= len(entries) - 1:
-                return
-            self._push_undo()
-            for idx in reversed(indices):
-                entries[idx + 1], entries[idx] = entries[idx], entries[idx + 1]
-            new_selected = {i + 1 for i in indices}
-
-        self._run_checks_and_refresh(reselect=new_selected)
-
-    def _move_selected_edge(self, top: bool) -> None:
-        if not self.scenery_file:
-            return
-        indices = self._selected_entry_indices()
-        if not indices:
-            return
-        entries = self.scenery_file.entries
-        selected_set = set(indices)
-        moving = [e for i, e in enumerate(entries) if i in selected_set]
-        rest = [e for i, e in enumerate(entries) if i not in selected_set]
-        new_order = (moving + rest) if top else (rest + moving)
-        if new_order == entries:
+        if all(self.sceneryFile.entries[index].enabled == enabled for index in selectedIndices):
             return
         self._push_undo()
-        self.scenery_file.entries = new_order
-        if top:
-            new_selected = set(range(len(moving)))
+        for entryIndex in selectedIndices:
+            self.sceneryFile.entries[entryIndex].enabled = enabled
+        self._run_checks_and_refresh(reselectIndices=set(selectedIndices))
+
+    def _move_selected(self, stepDelta: int) -> None:
+        """Shift selected scenery entries up (stepDelta < 0) or down (stepDelta > 0) by one slot."""
+        if not self.sceneryFile:
+            return
+        selectedIndices = self._selected_entry_indices()
+        if not selectedIndices:
+            return
+
+        entries = self.sceneryFile.entries
+        if stepDelta < 0:
+            if selectedIndices[0] == 0:
+                return
+            self._push_undo()
+            for entryIndex in selectedIndices:
+                entries[entryIndex - 1], entries[entryIndex] = (
+                    entries[entryIndex],
+                    entries[entryIndex - 1],
+                )
+            updatedSelection = {index - 1 for index in selectedIndices}
         else:
-            new_selected = set(range(len(rest), len(entries)))
-        self._run_checks_and_refresh(reselect=new_selected)
+            if selectedIndices[-1] >= len(entries) - 1:
+                return
+            self._push_undo()
+            for entryIndex in reversed(selectedIndices):
+                entries[entryIndex + 1], entries[entryIndex] = (
+                    entries[entryIndex],
+                    entries[entryIndex + 1],
+                )
+            updatedSelection = {index + 1 for index in selectedIndices}
+
+        self._run_checks_and_refresh(reselectIndices=updatedSelection)
+
+    def _move_selected_edge(self, moveToTop: bool) -> None:
+        """Move selected scenery entries as a block to the very top or bottom of the list."""
+        if not self.sceneryFile:
+            return
+        selectedIndices = self._selected_entry_indices()
+        if not selectedIndices:
+            return
+
+        entries = self.sceneryFile.entries
+        selectedIndexSet = set(selectedIndices)
+        movingEntries = [
+            entry for index, entry in enumerate(entries) if index in selectedIndexSet
+        ]
+        remainingEntries = [
+            entry for index, entry in enumerate(entries) if index not in selectedIndexSet
+        ]
+        reorderedEntries = (
+            (movingEntries + remainingEntries) if moveToTop else (remainingEntries + movingEntries)
+        )
+        if reorderedEntries == entries:
+            return
+
+        self._push_undo()
+        self.sceneryFile.entries = reorderedEntries
+        if moveToTop:
+            updatedSelection = set(range(len(movingEntries)))
+        else:
+            updatedSelection = set(range(len(remainingEntries), len(entries)))
+        self._run_checks_and_refresh(reselectIndices=updatedSelection)
 
     def _auto_sort(self) -> None:
-        if not self.scenery_file:
+        """Reorder all scenery entries using sort_entries after user confirmation."""
+        if not self.sceneryFile:
             return
-        sorted_list = sort_entries(self.scenery_file.entries)
-        if [e.raw_path for e in sorted_list] == [e.raw_path for e in self.scenery_file.entries]:
+        sortedEntries = sort_entries(self.sceneryFile.entries)
+        currentOrderSignature = [
+            (entry.rawPath, entry.enabled) for entry in self.sceneryFile.entries
+        ]
+        sortedOrderSignature = [(entry.rawPath, entry.enabled) for entry in sortedEntries]
+        if sortedOrderSignature == currentOrderSignature:
             messagebox.showinfo("Auto-Sort", "Entries are already in the recommended order.")
             return
-        confirm = messagebox.askyesno(
+
+        confirmed = messagebox.askyesno(
             "Auto-Sort Scenery",
             "Reorder all scenery packs according to X-Plane 12, simHeaven, "
             "XPMapEnhancement, and AutoOrtho priority rules?\n\n"
             "(Enabled/disabled states are preserved. You can Undo or inspect before saving.)",
         )
-        if not confirm:
+        if not confirmed:
             return
+
         self._push_undo()
-        self.scenery_file.entries = sorted_list
+        self.sceneryFile.entries = sortedEntries
         self._run_checks_and_refresh()
         self._update_status("Auto-sorted entries. Review and click Save to apply.")
 
     def _add_selected_unlisted(self, enabled: bool = True) -> None:
-        if not self.scenery_file:
+        """Append selected unlisted Custom Scenery folders into sceneryFile.entries.
+
+        Parameters:
+            enabled: When True, add as SCENERY_PACK; when False, add as SCENERY_PACK_DISABLED.
+        """
+        if not self.sceneryFile:
             return
-        selection = self.unlisted_tree.selection()
-        if not selection:
+        selectedItems = self.unlistedTree.selection()
+        if not selectedItems:
             return
+
+        foldersToAdd: list[str] = []
+        for itemId in selectedItems:
+            rowValues = self.unlistedTree.item(itemId, "values")
+            if rowValues and rowValues[0]:
+                foldersToAdd.append(str(rowValues[0]))
+        if not foldersToAdd:
+            return
+
         self._push_undo()
-        added_indices: set[int] = set()
-        for iid in selection:
-            vals = self.unlisted_tree.item(iid, "values")
-            if not vals:
-                continue
-            folder_name = vals[0]
-            add_unlisted_folder(self.scenery_file, folder_name, enabled=enabled)
-            added_indices.add(len(self.scenery_file.entries) - 1)
-        self._run_checks_and_refresh(reselect=added_indices)
+        addedIndices: set[int] = set()
+        for folderName in foldersToAdd:
+            add_unlisted_folder(self.sceneryFile, folderName, enabled=enabled)
+            addedIndices.add(len(self.sceneryFile.entries) - 1)
+
+        self._run_checks_and_refresh(reselectIndices=addedIndices)
         self._update_status(
-            f"Added {len(added_indices)} folder(s). Use Auto-Sort or Move Up/Down, then Save."
+            f"Added {len(addedIndices)} folder(s). Use Auto-Sort or Move Up/Down, then Save."
         )
 
-    # --- Refresh & rendering ---
+    # -----------------------------------------------------------------------
+    # Validation refresh and UI rendering
+    # -----------------------------------------------------------------------
 
-    def _run_checks_and_refresh(self, reselect: set[int] | None = None) -> None:
-        if not self.scenery_file:
+    def _run_checks_and_refresh(self, reselectIndices: set[int] | None = None) -> None:
+        """Re-run check_scenery_file and refresh the scenery list, issues tab, unlisted tab, and status bar."""
+        if not self.sceneryFile:
             return
-        self.report = check_scenery_file(self.scenery_file)
-        self._refresh_tree(reselect=reselect)
+        self.validationReport = check_scenery_file(self.sceneryFile)
+        self._refresh_tree(reselectIndices=reselectIndices)
         self._refresh_issues()
         self._refresh_unlisted()
         self._update_status()
 
-    def _matches_filter(self, idx: int, entry: SceneryEntry) -> bool:
-        query = self.search_var.get().strip().lower()
-        if query:
-            haystack = f"{entry.name} {entry.category.label} {entry.disk_status.value}".lower()
-            if query not in haystack:
+    def _matches_filter(self, entryIndex: int, entry: SceneryEntry) -> bool:
+        """Return True if a scenery entry matches both the active search text and category filter."""
+        searchQuery = self.searchQueryVar.get().strip().lower()
+        if searchQuery:
+            searchableText = (
+                f"{entry.name} {entry.rawPath} {entry.category.label} {entry.diskStatus.value}"
+            ).lower()
+            if searchQuery not in searchableText:
                 return False
 
-        cat_filter = self.category_var.get()
-        if cat_filter == CATEGORY_FILTER_ALL:
+        categoryFilter = self.categoryFilterVar.get()
+        if categoryFilter == CATEGORY_FILTER_ALL:
             return True
-        if cat_filter == CATEGORY_FILTER_ISSUES:
-            return idx in self.report.entry_issues
-        if cat_filter == CATEGORY_FILTER_SIMHEAVEN_GROUP:
+        if categoryFilter == CATEGORY_FILTER_ISSUES:
+            return entryIndex in self.validationReport.issuesByEntryIndex
+        if categoryFilter == CATEGORY_FILTER_SIMHEAVEN_GROUP:
             return entry.category in (Category.SIMHEAVEN, Category.SIMHEAVEN_DISABLE)
-        return entry.category.label == cat_filter
+        return entry.category.label == categoryFilter
 
-    def _refresh_tree(self, reselect: set[int] | None = None) -> None:
-        self.tree.delete(*self.tree.get_children())
-        self._iid_to_index.clear()
-        if not self.scenery_file:
+    def _refresh_tree(self, reselectIndices: set[int] | None = None) -> None:
+        """Repopulate the main scenery entries Treeview applying active filters and row highlights."""
+        self.entriesTree.delete(*self.entriesTree.get_children())
+        self._treeItemToEntryIndex.clear()
+        if not self.sceneryFile:
             return
 
-        for idx, entry in enumerate(self.scenery_file.entries):
-            if not self._matches_filter(idx, entry):
+        for entryIndex, entry in enumerate(self.sceneryFile.entries):
+            if not self._matches_filter(entryIndex, entry):
                 continue
 
-            entry_issues = self.report.entry_issues.get(idx, [])
-            status_text = "Enabled" if entry.enabled else "Disabled"
-            disk_text = entry.disk_status.value
-            if entry.is_symlink and entry.disk_status == DiskStatus.OK:
-                disk_text = "OK (symlink)"
+            entryIssues = self.validationReport.issuesByEntryIndex.get(entryIndex, [])
+            statusText = "Enabled" if entry.enabled else "Disabled"
+            diskText = entry.diskStatus.value
+            if entry.isSymlink and entry.diskStatus == DiskStatus.OK:
+                diskText = "OK (symlink)"
 
-            issue_summary = ""
-            row_tag = ""
-            if entry_issues:
-                severities = {i.severity for i in entry_issues}
-                if Severity.ERROR in severities:
-                    row_tag = "error"
-                    issue_summary = f"[ERROR] {entry_issues[0].message}"
-                elif Severity.WARNING in severities:
-                    row_tag = "warning"
-                    issue_summary = f"[WARN] {entry_issues[0].message}"
+            issueSummary = ""
+            severityTag = ""
+            if entryIssues:
+                issueSeverities = {issue.severity for issue in entryIssues}
+                if Severity.ERROR in issueSeverities:
+                    severityTag = "error"
+                    issueSummary = f"[ERROR] {entryIssues[0].message}"
+                elif Severity.WARNING in issueSeverities:
+                    severityTag = "warning"
+                    issueSummary = f"[WARN] {entryIssues[0].message}"
                 else:
-                    row_tag = "info"
-                    issue_summary = f"[INFO] {entry_issues[0].message}"
-                if len(entry_issues) > 1:
-                    issue_summary += f" (+{len(entry_issues) - 1} more)"
+                    severityTag = "info"
+                    issueSummary = f"[INFO] {entryIssues[0].message}"
+                if len(entryIssues) > 1:
+                    issueSummary += f" (+{len(entryIssues) - 1} more)"
 
-            tags: tuple[str, ...]
+            rowTags: tuple[str, ...]
             if entry.category == Category.GLOBAL_AIRPORTS and entry.enabled:
-                tags = ("global_airports",)
+                rowTags = ("globalAirports",)
             elif not entry.enabled:
-                tags = ("disabled",)
-            elif row_tag:
-                tags = (row_tag,)
+                rowTags = ("disabled",)
+            elif severityTag:
+                rowTags = (severityTag,)
             else:
-                tags = ()
+                rowTags = ()
 
-            iid = self.tree.insert(
+            displayName = entry.name or entry.rawPath
+            itemId = self.entriesTree.insert(
                 "",
                 tk.END,
                 values=(
-                    idx + 1,
-                    status_text,
+                    entryIndex + 1,
+                    statusText,
                     entry.category.label,
-                    entry.name,
-                    disk_text,
-                    issue_summary,
+                    displayName,
+                    diskText,
+                    issueSummary,
                 ),
-                tags=tags,
+                tags=rowTags,
             )
-            self._iid_to_index[iid] = idx
+            self._treeItemToEntryIndex[itemId] = entryIndex
 
-        if reselect:
-            self._reselect_indices(reselect)
+        if reselectIndices:
+            self._reselect_indices(reselectIndices)
 
     def _refresh_issues(self) -> None:
-        self.issues_tree.delete(*self.issues_tree.get_children())
-        self._issue_iid_to_entry_index.clear()
+        """Repopulate the Validation Issues Treeview respecting the selected severity filter."""
+        self.issuesTree.delete(*self.issuesTree.get_children())
+        self._issueItemToEntryIndex.clear()
 
-        sev_filter = self.severity_var.get().lower()
-        for issue in self.report.issues:
-            if sev_filter != "all" and issue.severity.value != sev_filter:
+        severityFilter = self.severityFilterVar.get().lower()
+        for issue in self.validationReport.issues:
+            if severityFilter != "all" and issue.severity.value != severityFilter:
                 continue
-            line_text = str(issue.line_index + 1) if issue.line_index is not None else "-"
-            iid = self.issues_tree.insert(
+
+            if issue.entryIndex is not None:
+                locationText = str(issue.entryIndex + 1)
+            elif issue.sourceLineNumber is not None:
+                locationText = f"L{issue.sourceLineNumber}"
+            else:
+                locationText = "-"
+
+            itemId = self.issuesTree.insert(
                 "",
                 tk.END,
                 values=(
                     issue.severity.value.upper(),
-                    line_text,
-                    issue.entry_name or "(general)",
+                    locationText,
+                    issue.entryName or "(general)",
                     issue.message,
                 ),
                 tags=(issue.severity.value,),
             )
-            self._issue_iid_to_entry_index[iid] = issue.line_index
+            self._issueItemToEntryIndex[itemId] = issue.entryIndex
 
-        total_issues = len(self.report.issues)
-        self.notebook.tab(0, text=f"Issues ({total_issues})")
+        totalIssues = len(self.validationReport.issues)
+        self.detailsNotebook.tab(0, text=f"Issues ({totalIssues})")
 
     def _refresh_unlisted(self) -> None:
-        self.unlisted_tree.delete(*self.unlisted_tree.get_children())
-        for folder in self.report.unlisted_folders:
-            cat = classify_by_name(folder)
-            cat_label = cat.label if cat else "Unclassified"
-            self.unlisted_tree.insert("", tk.END, values=(folder, cat_label))
-        self.notebook.tab(1, text=f"Unlisted Folders ({len(self.report.unlisted_folders)})")
+        """Repopulate the Unlisted Folders Treeview with detected categories."""
+        self.unlistedTree.delete(*self.unlistedTree.get_children())
+        for folderName in self.validationReport.unlistedFolders:
+            detectedCategory = classify_by_name(folderName)
+            categoryLabel = detectedCategory.label if detectedCategory else "Unclassified"
+            self.unlistedTree.insert("", tk.END, values=(folderName, categoryLabel))
+        self.detailsNotebook.tab(
+            1, text=f"Unlisted Folders ({len(self.validationReport.unlistedFolders)})"
+        )
 
     def _on_issue_select(self, _event: tk.Event) -> None:
-        sel = self.issues_tree.selection()
-        if not sel:
+        """Jump to and select the scenery entry associated with the clicked validation issue."""
+        if not self.sceneryFile:
             return
-        entry_idx = self._issue_iid_to_entry_index.get(sel[0])
-        if entry_idx is None:
+        selectedItems = self.issuesTree.selection()
+        if not selectedItems:
+            return
+        targetEntryIndex = self._issueItemToEntryIndex.get(selectedItems[0])
+        if targetEntryIndex is None:
+            return
+        if not (0 <= targetEntryIndex < len(self.sceneryFile.entries)):
             return
 
-        # If currently filtered out, reset filters so user can see the target row
-        if not any(idx == entry_idx for idx in self._iid_to_index.values()):
-            self.search_var.set("")
-            self.category_var.set(CATEGORY_FILTER_ALL)
+        # Reset active filters when the target row is currently hidden.
+        if targetEntryIndex not in self._treeItemToEntryIndex.values():
+            self.searchQueryVar.set("")
+            self.categoryFilterVar.set(CATEGORY_FILTER_ALL)
             self._refresh_tree()
 
-        self._reselect_indices({entry_idx})
+        self._reselect_indices({targetEntryIndex})
 
-    def _update_status(self, prefix: str | None = None) -> None:
-        if not self.scenery_file:
-            self.status_var.set(prefix or "No file loaded.")
+    def _update_status(self, prefixMessage: str | None = None) -> None:
+        """Refresh the status bar summary and dirty indicator in the window title."""
+        if not self.sceneryFile:
+            self.statusTextVar.set(prefixMessage or "No file loaded.")
+            self.root.title(APP_TITLE)
             return
-        total = len(self.scenery_file.entries)
-        enabled = sum(1 for e in self.scenery_file.entries if e.enabled)
-        disabled = total - enabled
-        dirty_text = " | UNSAVED CHANGES" if self.dirty else ""
-        base = (
-            f"{total} packs ({enabled} enabled, {disabled} disabled) | "
-            f"{self.report.error_count} error(s), "
-            f"{self.report.warning_count} warning(s), "
-            f"{self.report.info_count} info{dirty_text}"
+
+        totalCount = len(self.sceneryFile.entries)
+        enabledCount = sum(1 for entry in self.sceneryFile.entries if entry.enabled)
+        disabledCount = totalCount - enabledCount
+        dirtyBanner = " | UNSAVED CHANGES" if self.hasUnsavedChanges else ""
+        summaryText = (
+            f"{totalCount} packs ({enabledCount} enabled, {disabledCount} disabled) | "
+            f"{self.validationReport.errorCount} error(s), "
+            f"{self.validationReport.warningCount} warning(s), "
+            f"{self.validationReport.infoCount} info{dirtyBanner}"
         )
-        self.status_var.set(f"{prefix}  —  {base}" if prefix else base)
-        title = "X-Plane 12 Scenery Manager"
-        self.root.title(f"*{title}" if self.dirty else title)
+        self.statusTextVar.set(
+            f"{prefixMessage}  —  {summaryText}" if prefixMessage else summaryText
+        )
+        self.root.title(f"*{APP_TITLE}" if self.hasUnsavedChanges else APP_TITLE)
 
 
-def run_gui(ini_path: Path | None = None) -> None:
-    root = tk.Tk()
-    SceneryManagerApp(root, ini_path=ini_path)
-    root.mainloop()
+def run_gui(iniPath: Path | None = None) -> None:
+    """Create the root Tk window and start the Scenery Manager desktop event loop.
+
+    Parameters:
+        iniPath: Optional initial path to scenery_packs.ini.
+    """
+    rootWindow = tk.Tk()
+    SceneryManagerApp(rootWindow, iniPath=iniPath)
+    rootWindow.mainloop()
